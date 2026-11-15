@@ -115,6 +115,8 @@ def _scan_dedup_registry(storage: FileStorageManager) -> tuple[set[str], dict[st
 
     扫描范围 = 最终目录 + 临时目录（上次采集残留）+ 配置的历史下载目录，三者都会参与去重。
     """
+    import config
+
     log("\n[0/6] 扫描已有文件 MD5，用于去重...")
     image_dirs, video_dirs = _dedup_scan_dirs(storage)
 
