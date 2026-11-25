@@ -176,19 +176,22 @@ async def main():
     """主函数：协调整个抓取流程。
 
     流程概览：
-    1. 获取 URL 列表（有道云/本地文件）
-    2. 过滤已处理的 URL（查数据库去重）
-    3. 扫描已有文件 MD5/视频指纹用于下载去重
-    4. 启动 Playwright 无头浏览器
-    5. 逐个访问 URL，提取页面数据（标题、作者、视频/图片链接）
-    6. 并发下载视频和图片文件
-    7. 保存结果 JSON 并输出分类统计信息
+    1. 恢复上次未完成的合并
+    2. 获取 URL 列表（有道云/本地文件），用全局源库过滤已处理的 URL
+    3. 若没有待抓取的 URL，直接退出（不拷贝、不合并、不移动文件）
+    4. 拷贝源库到本地临时库
+    5. 扫描已有文件 MD5/视频指纹用于下载去重
+    6. 启动 Playwright 无头浏览器
+    7. 逐个访问 URL，提取页面数据（标题、作者、视频/图片链接）
+    8. 并发下载视频和图片文件
+    9. 保存结果 JSON 并输出分类统计信息
+    10. 合并本地库新增数据回源库
     """
     log("=" * 60)
     log("  抖音网页内容抓取工具 (Playwright)")
     log("=" * 60)
 
-    # ── 同步管理器：拷贝 → 本地库 → 爬虫 → 合并 → 源库 ──
+    # ── 同步管理器：源库判断 → 本地库 → 爬虫 → 合并 → 源库 ──
     from config import DB_FILE
     _original_db = DB_FILE
     _data_dir = Path(__file__).parent.parent / "data"
@@ -200,10 +203,18 @@ async def main():
         return
     _sync_mgr = SyncManager(_original_db, _data_dir)
 
-    # 1. 恢复上次可能未完成的合并（崩溃/异常中断等场景）
+    # 1. 恢复上次可能未完成的合并（崩溃/异常中断等场景），确保源库已包含上次已抓取的数据
     _sync_mgr.recover_pending()
 
-    # 2. 拷贝源库到本地（带时间戳版本），避免抓取过程中频繁触发百度网盘同步
+    # 2. 直接用全局源库判断是否有待抓取的 URL（无需先拷贝临时库）
+    url_list, skipped_count, url_source = _fetch_urls()
+
+    if not url_list:
+        log(f"\n  共 0 个 URL 待处理，全部已处理过")
+        _process_lock.release()
+        return
+
+    # 3. 有待抓取的 URL，才拷贝源库到本地（带时间戳版本），避免抓取过程中频繁触发百度网盘同步
     _temp_db = _sync_mgr.copy_to_local()
 
     # 后续所有数据库操作走本地临时文件，不再触发网盘 IO
@@ -211,24 +222,11 @@ async def main():
     config.DB_FILE = _temp_db
 
     try:
-        # ── 步骤1-2：获取并过滤 URL ──
-        url_list, skipped_count, url_source = _fetch_urls()
+        log(f"\n共 {len(url_list)} 个 URL 待处理\n")
 
         # ── 步骤3：准备目录和去重注册表 ──
         storage = FileStorageManager()
         storage.setup()
-
-        if not url_list:
-            log(f"\n  共 0 个 URL 待处理，全部已处理过")
-            # 将上次运行遗留的临时文件移动到最终目录
-            storage.move_all_to_final()
-            if url_source != "youdao":
-                log("本地文件模式：清空 tmp.txt 并 git 提交...")
-                from data.local_file import clear_tmp_and_git_commit_push
-                clear_tmp_and_git_commit_push()
-            return
-
-        log(f"\n共 {len(url_list)} 个 URL 待处理\n")
         md5_registry, video_hash_registry, image_hash_registry = _scan_dedup_registry(storage)
 
         # ── 步骤4-7：浏览器 + 管线处理 ──
@@ -266,7 +264,7 @@ async def main():
         _finalize(stats, storage, url_source, skipped_count)
 
     finally:
-        # ── 3. 将本地库新增数据合并到百度网盘同步目录（增量追加，不覆盖已有数据）──
+        # ── 4. 将本地库新增数据合并到百度网盘同步目录（增量追加，不覆盖已有数据）──
         log(f"\n  正在将新增数据合并回百度网盘...")
         try:
             _sync_mgr.merge_to_original(_temp_db)
