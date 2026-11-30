@@ -17,6 +17,7 @@ from data.db_sync_manager import SyncManager
 from common.logger import log
 from core.browser_manager import BrowserManager
 from core.url_processor import UrlProcessor
+from playwright._impl._errors import TargetClosedError
 from core.file_storage import FileStorageManager
 from entity.scrape_stats import ScrapeStats
 from common.utils import normalize_url, scan_existing_md5s
@@ -256,6 +257,9 @@ async def main():
                     )
                 except ConnectionError:
                     log(f"\n  ⚠️ 浏览器连接断开，停止处理剩余 {len(url_list) - url_idx} 个 URL")
+                    break
+                except TargetClosedError:
+                    log(f"\n  ⚠️ 浏览器页面被关闭或崩溃，停止处理剩余 {len(url_list) - url_idx} 个 URL")
                     break
                 if ctx is None:
                     continue
