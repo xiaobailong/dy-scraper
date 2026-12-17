@@ -9,7 +9,6 @@
 """
 
 import asyncio
-import hashlib
 import os
 import re
 import sys
@@ -184,57 +183,6 @@ def deduplicate_douyin_urls(urls: List[str]) -> List[str]:
     return result
 
 
-def _locked_write(file_path: str, data: bytes) -> None:
-    fd = os.open(file_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_BINARY)
-    try:
-        try:
-            import msvcrt
-            msvcrt.locking(fd, msvcrt.LK_LOCK, len(data) + 1)
-        except (ImportError, OSError):
-            pass
-        os.write(fd, data)
-        try:
-            import msvcrt
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, len(data) + 1)
-        except (ImportError, OSError):
-            pass
-    finally:
-        os.close(fd)
-
-
-def download_file_sync(url: str, save_path: Path, referer: str = "") -> tuple:
-    """同步下载文件，返回 (成功, 大小描述, md5, 实际下载地址, 页面来源)，无大小限制"""
-    try:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        }
-        if referer:
-            headers["Referer"] = referer
-
-        req = Request(url, headers=headers)
-        with urlopen(req, timeout=300) as resp:
-            actual_url = resp.geturl()
-            chunks = []
-            total = 0
-            while True:
-                chunk = resp.read(8192)
-                if not chunk:
-                    break
-                total += len(chunk)
-                chunks.append(chunk)
-
-            data = b"".join(chunks)
-            md5 = hashlib.md5(data).hexdigest()
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            _locked_write(str(save_path), data)
-            return True, format_bytes(len(data)), md5, actual_url, referer
-    except Exception as e:
-        if save_path.exists():
-            safe_unlink(save_path)
-        return False, str(e), "", "", ""
-
-
 async def download_files(
     ctx: "PageContext",
     save_dir: Path,
@@ -294,7 +242,7 @@ async def download_files(
 # ============================================================
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).parent.parent / 'src'))
-from core.downloader import deduplicate_videos, extract_urls_from_network, sort_images_by_quality
+from core.downloader import deduplicate_videos, download_file_sync, extract_urls_from_network, sort_images_by_quality
 from core.metadata import extract_metadata
 from entity.page_context import PageContext
 from api.douyin_detail import create_detail_response_collector

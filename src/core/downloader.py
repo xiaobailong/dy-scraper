@@ -7,12 +7,13 @@ import asyncio
 import hashlib
 import os
 import re
+import shutil
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
 
 from config import MAX_FILE_SIZE, MIN_FILE_SIZE
 from common.logger import log
@@ -24,63 +25,71 @@ if TYPE_CHECKING:
     from entity.page_context import PageContext
 
 
-def _locked_write(file_path: str, data: bytes) -> None:
-    """Windows 文件锁写入：打开文件→加锁→写入→解锁→关闭，防止其他进程（如杀毒软件）在写入期间占用"""
-    fd = os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY)
-    try:
-        nbytes = max(len(data), 1)
-        try:
-            import msvcrt
-            msvcrt.locking(fd, msvcrt.LK_LOCK, nbytes)
-        except (ImportError, OSError):
-            pass
-        os.write(fd, data)
-        try:
-            import msvcrt
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, nbytes)
-        except (ImportError, OSError):
-            pass
-    finally:
-        os.close(fd)
+# urllib 的 OpenSSL TLS 指纹会被 www.douyin.com / douyinvod.com 直接重置连接
+# （WinError 10054），Windows 自带 curl.exe 走 Schannel 指纹可正常下载，故用 curl 实现。
+_CURL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
 
-def download_file_sync(url: str, save_path: Path, referer: str = "") -> tuple[bool, str, str]:
-    """同步下载文件，返回 (成功, 大小描述, md5, 实际下载地址, 页面来源)，超过 MAX_FILE_SIZE 自动终止"""
+def _curl_bin() -> str:
+    return shutil.which("curl.exe") or shutil.which("curl") or "curl.exe"
+
+
+def _md5_of_file(path: Path) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_file_sync(url: str, save_path: Path, referer: str = "",
+                       max_size: int | None = MAX_FILE_SIZE) -> tuple[bool, str, str]:
+    """同步下载文件（curl.exe 实现），返回 (成功, 大小描述, md5, 实际下载地址, 页面来源)
+
+    max_size 为 None 时不限制大小；超过限制时终止并删除临时文件。
+    """
+    tmp_path = save_path.with_name(save_path.name + ".part")
     try:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        }
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            _curl_bin(), "-sS", "-L", "--fail",
+            "--connect-timeout", "15", "--max-time", "300",
+            "--retry", "2", "--retry-delay", "2",
+            "-A", _CURL_UA,
+            "-o", str(tmp_path),
+            "-w", "%{http_code}\t%{size_download}\t%{url_effective}",
+        ]
         if referer:
-            headers["Referer"] = referer
+            cmd += ["-e", referer]
+        cmd.append(url)
 
-        req = Request(url, headers=headers)
-        with urlopen(req, timeout=120) as resp:
-            actual_url = resp.geturl()
-            chunks = []
-            total = 0
-            while True:
-                chunk = resp.read(8192)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_FILE_SIZE:
-                    resp.close()
-                    if save_path.exists():
-                        safe_unlink(save_path)
-                    return False, f"超过{format_bytes(MAX_FILE_SIZE)}限制({format_bytes(total)})", "", "", ""
-                chunks.append(chunk)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
+        if proc.returncode != 0 or not tmp_path.exists():
+            if tmp_path.exists():
+                safe_unlink(tmp_path)
+            err = (proc.stderr or "").strip() or f"curl rc={proc.returncode}"
+            return False, err[:200], "", "", ""
 
-            data = b"".join(chunks)
-            md5 = hashlib.md5(data).hexdigest()
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            _locked_write(str(save_path), data)
-            if not save_path.exists():
-                return False, "文件写入后消失（可能被杀毒软件拦截）", "", "", ""
-            return True, format_bytes(len(data)), md5, actual_url, referer
+        total = tmp_path.stat().st_size
+        if max_size is not None and total > max_size:
+            safe_unlink(tmp_path)
+            return False, f"超过{format_bytes(max_size)}限制({format_bytes(total)})", "", "", ""
+
+        actual_url = url
+        parts = (proc.stdout or "").strip().split("\t")
+        if len(parts) == 3:
+            if not parts[0].startswith("2"):
+                safe_unlink(tmp_path)
+                return False, f"HTTP {parts[0]}", "", "", ""
+            actual_url = parts[2]
+
+        md5 = _md5_of_file(tmp_path)
+        os.replace(tmp_path, save_path)
+        return True, format_bytes(total), md5, actual_url, referer
     except Exception as e:
-        if save_path.exists():
-            safe_unlink(save_path)
+        if tmp_path.exists():
+            safe_unlink(tmp_path)
         return False, str(e), "", "", ""
 
 
