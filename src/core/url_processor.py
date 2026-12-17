@@ -72,6 +72,10 @@ class UrlProcessor:
         log("[2/6] 访问目标页面...")
         goto_ok = True
         connection_lost = False
+        # 【关键】detail API 响应可能在下跳到详情页至 domcontentloaded 之间就已返回，
+        # 所以切片起点必须在 goto 之前取；上一页面延迟到达的响应由
+        # metadata 里的 aweme_id 归属校验（_detail_belongs_to_current_page）过滤。
+        _detail_start = len(detail_responses)
         try:
             await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
         except Exception as e:
@@ -88,11 +92,7 @@ class UrlProcessor:
 
         if not goto_ok:
             skip_reason = "浏览器连接断开" if connection_lost else "页面加载失败"
-            log(f"  ⚠️ {skip_reason}，跳过当前 URL")
-            self._db.insert_skipped(
-                normalize_url(target_url),
-                skip_reason=skip_reason,
-            )
+            log(f"  ⚠️ {skip_reason}，跳过当前 URL（不写入跳过表，下次运行会重试）")
             if connection_lost:
                 raise ConnectionError("浏览器连接已断开，无法继续处理后续 URL")
             return None, last_final_url or ""
@@ -106,36 +106,60 @@ class UrlProcessor:
             )
             return None, last_final_url or ""
 
-        # 【关键修复】goto() 完成后才设置切片起点，防止跨页面请求污染
+        # 【关键修复】goto() 完成后才设置网络请求切片起点，防止跨页面请求污染
         _req_start = len(collected_requests)
-        _detail_start = len(detail_responses)
 
-        # ── 3. 等待渲染 ──
-        log("[3/6] 等待页面内容渲染...")
-        try:
-            await page.wait_for_selector("video", timeout=15000)
-            log("  视频元素已加载")
-        except Exception:
-            log("  未检测到视频元素，继续尝试...")
-        await asyncio.sleep(5)
+        # ── 3~6. 等待渲染 + 提取 + 合并（空壳页自动重试）──
+        MAX_EMPTY_RETRY = 3
+        ctx = None
+        for attempt in range(1, MAX_EMPTY_RETRY + 1):
+            if attempt > 1:
+                log(f"  [重试 {attempt}/{MAX_EMPTY_RETRY}] 页面未渲染出内容（空壳页），重新加载...")
+                _req_start = len(collected_requests)
+                _detail_start = len(detail_responses)
+                try:
+                    await page.reload(wait_until="domcontentloaded", timeout=30000)
+                except Exception as e:
+                    log(f"  页面重新加载失败: {str(e)[:150]}")
+                    break
+                try:
+                    final_url = page.url
+                except Exception:
+                    pass
 
-        # ── 4. 创建上下文 ──
-        ctx = PageContext(short_url=target_url, final_url=final_url)
-        ctx.push_stage("ctx_create")
+            log("[3/6] 等待页面内容渲染...")
+            try:
+                await page.wait_for_selector("video", timeout=15000)
+                log("  视频元素已加载")
+            except Exception:
+                log("  未检测到视频元素，继续尝试...")
+            await asyncio.sleep(5)
 
-        # ── 5. 提取元数据 ──
-        log("[4/6] 提取页面数据...")
-        _new_detail = detail_responses[_detail_start:]
-        ctx = await metadata.extract_metadata(page, _new_detail, ctx)
-        ctx.push_stage("extract_meta")
+            # ── 创建上下文 ──
+            ctx = PageContext(short_url=target_url, final_url=final_url)
+            ctx.push_stage("ctx_create")
 
-        _new_requests = collected_requests[_req_start:]
-        ctx.network_video_urls, ctx.network_image_urls = extract_urls_from_network(_new_requests)
-        ctx.push_stage("extract_network")
+            # ── 提取元数据 ──
+            log("[4/6] 提取页面数据...")
+            ctx = await metadata.extract_metadata(page, detail_responses[_detail_start:], ctx)
+            ctx.push_stage("extract_meta")
 
-        # ── 6. 合并 URL ──
-        self._merge_urls(ctx)
-        ctx.push_stage("merge_urls")
+            _new_requests = collected_requests[_req_start:]
+            ctx.network_video_urls, ctx.network_image_urls = extract_urls_from_network(_new_requests)
+            ctx.push_stage("extract_network")
+
+            # ── 合并 URL ──
+            self._merge_urls(ctx)
+            ctx.push_stage("merge_urls")
+
+            if not self._is_empty_shell(ctx):
+                break
+            log(f"  ⚠️ 页面为空壳（标题/作者/媒体均为空），第 {attempt}/{MAX_EMPTY_RETRY} 次提取失败")
+
+        if ctx is not None and self._is_empty_shell(ctx):
+            log(f"  ⚠️ 页面连续 {MAX_EMPTY_RETRY} 次均为空壳（疑似风控/加载失败），"
+                f"跳过当前 URL 且不写入跳过表，下次运行会重试")
+            return None, final_url
 
         # 输出摘要
         author_info = ctx.author or "(未获取到)"
@@ -178,6 +202,24 @@ class UrlProcessor:
     # ──────────────────────────────────────────────
     # 内部方法
     # ──────────────────────────────────────────────
+
+    @staticmethod
+    def _is_empty_shell(ctx: PageContext) -> bool:
+        """判断页面是否为空壳（未成功渲染）：
+        标题、作者、所有来源的媒体链接均为空，且没有拿到 detail API 响应。"""
+        if ctx.title or ctx.author:
+            return False
+        if ctx.api_response_count:
+            return False
+        for urls in (
+            ctx.api_video_urls, ctx.api_image_urls,
+            ctx.dom_video_urls, ctx.dom_image_urls,
+            ctx.network_video_urls, ctx.network_image_urls,
+            ctx.video_urls, ctx.image_urls,
+        ):
+            if urls:
+                return False
+        return True
 
     def _validate_url(self, final_url: str, last_final_url: str | None) -> tuple[bool, str]:
         """校验 final_url 是否可用，返回 (是否有效, 跳过原因)"""
