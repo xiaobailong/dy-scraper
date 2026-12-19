@@ -16,6 +16,8 @@
   4. 复用 scraper.py 的去重/下载流程（UrlProcessor、BrowserManager、FileStorageManager、
      SyncManager、_scan_dedup_registry 等），以无头模式批量抓取全部作品；
      已抓取过的作品（按 URL 与作品 ID 双重判断）自动跳过
+  5. 文件管理按博主名增加一层：抓取期间文件放在临时目录 {博主名}/videos、{博主名}/images，
+     抓取完成后将博主名文件夹整体移动到 D:\\TMP\\douyin\\{博主名}\\ 下
 
 用法：
   python main/scrape_user_all.py                 # 登录(如需) -> 采集主页作品 -> 批量抓取
@@ -443,8 +445,11 @@ async def collect_works(
     db: DBUtils,
     max_works: int = 0,
     max_scrolls: int = 400,
-) -> list[dict]:
-    """后台无头模式打开用户主页，滚动加载并采集全部作品链接"""
+) -> tuple[list[dict], str]:
+    """后台无头模式打开用户主页，滚动加载并采集全部作品链接。
+
+    返回 (works, author_name)，author_name 为主页博主昵称。
+    """
     log("\n" + "=" * 60)
     log(f"  后台无头模式采集主页作品: {homepage_url}")
     log("=" * 60)
@@ -466,7 +471,7 @@ async def collect_works(
         except Exception as e:
             log(f"  ⚠️ 打开主页失败: {e}")
             await browser.close()
-            return []
+            return [], ""
 
         # 等待第一页作品接口返回
         for _ in range(20):
@@ -483,11 +488,26 @@ async def collect_works(
                         '#login-panel-new, [id*="login-panel"], [class*="login-panel"], canvas[class*="qr"]'
                     );
                     const hasLoginText = txt.includes('扫码登录') || txt.includes('验证码登录');
+                    let authorName = '';
+                    const info = document.querySelector('[data-e2e="user-info"]');
+                    if (info && info.innerText) {
+                        const first = info.innerText.split('\\n').map(s => s.trim()).filter(Boolean)[0] || '';
+                        if (first) authorName = first;
+                    }
+                    if (!authorName) {
+                        const h1 = document.querySelector('h1');
+                        if (h1) authorName = (h1.innerText || '').trim();
+                    }
+                    if (!authorName) {
+                        const mt = (document.title || '').match(/^(.+?)的抖音/);
+                        if (mt) authorName = mt[1].trim();
+                    }
                     return {
                         url: window.location.href,
                         title: document.title || '',
                         hasQr: hasQr,
                         hasLoginText: hasLoginText,
+                        authorName: authorName,
                         bodyText: txt.slice(0, 200),
                     };
                 }
@@ -497,6 +517,9 @@ async def collect_works(
             page_info = {}
         log(f"  当前页面地址: {page_info.get('url', page.url)}")
         log(f"  页面标题: {page_info.get('title', '')}")
+        author_name = (page_info.get("authorName") or "").strip()
+        if author_name:
+            log(f"  博主昵称: {author_name}")
         if page_info.get("hasQr") or page_info.get("hasLoginText"):
             log("  ⚠️ 页面出现登录/扫码提示，当前 cookies 可能未登录或已失效")
 
@@ -625,7 +648,7 @@ async def collect_works(
         video_count = sum(1 for w in works if w.get("kind") == "video")
         note_count = sum(1 for w in works if w.get("kind") == "note")
         log(f"  共采集到 {len(works)} 个作品（视频 {video_count}，图文 {note_count}）")
-        return works
+        return works, author_name
 
 
 # ============================================================
@@ -677,8 +700,80 @@ def filter_pending_urls(db: DBUtils, url_list: list[str]) -> tuple[list[str], in
     return pending, skipped
 
 
-async def batch_scrape(url_list: list[str], skipped_count: int, original_db: str) -> None:
-    """批量抓取作品链接（复用 scraper.py 的存储、去重、下载管线）"""
+class BloggerFileStorageManager(FileStorageManager):
+    """主播批量抓取专用文件管理器：在公共 FileStorageManager 基础上按博主名增加一层目录。
+
+    - 抓取期间临时目录: {temp_base}/{博主名}/videos、{temp_base}/{博主名}/images
+    - 抓取完成后整体移动: {final_base}/{博主名}/videos、{final_base}/{博主名}/images
+    - 未传 blogger_folder 时退回公共 FileStorageManager 默认行为
+    """
+
+    def __init__(
+        self,
+        temp_base: Path = Path("C:/Users/766698/Downloads"),
+        final_base: Path = Path("D:/TMP/douyin"),
+        blogger_folder: str | None = None,
+    ):
+        self._temp_base = Path(temp_base)
+        self._final_base = Path(final_base)
+        self.blogger_folder = blogger_folder
+        if blogger_folder:
+            self.temp_blogger_dir = self._temp_base / blogger_folder
+            self.final_blogger_dir = self._final_base / blogger_folder
+            self.temp_video_dir = self.temp_blogger_dir / "videos"
+            self.temp_image_dir = self.temp_blogger_dir / "images"
+            self.final_video_dir = self.final_blogger_dir / "videos"
+            self.final_image_dir = self.final_blogger_dir / "images"
+        else:
+            self.temp_blogger_dir = None
+            self.final_blogger_dir = None
+            super().__init__(temp_base=self._temp_base, final_base=self._final_base)
+
+    def setup(self) -> None:
+        if not self.blogger_folder:
+            super().setup()
+            return
+        self.temp_video_dir.mkdir(parents=True, exist_ok=True)
+        self.temp_image_dir.mkdir(parents=True, exist_ok=True)
+        has_temp_video = any(f.is_file() for f in self.temp_video_dir.iterdir())
+        has_temp_image = any(f.is_file() for f in self.temp_image_dir.iterdir())
+        if has_temp_video or has_temp_image:
+            log("\n检测到临时目录有残留文件（上次采集未完成），检查是否与目标目录重复...")
+            self._dedup_temp_with_final(self.temp_video_dir, self.final_video_dir, "视频")
+            self._dedup_temp_with_final(self.temp_image_dir, self.final_image_dir, "图片")
+            log("临时目录去重校验完成\n")
+
+    def move_all_to_final(self) -> dict:
+        if not self.blogger_folder:
+            return super().move_all_to_final()
+        log(f"\n{'=' * 60}")
+        log("  移动博主文件夹到最终目录...")
+        log(f"{'=' * 60}")
+        log(f"  博主临时目录: {self.temp_blogger_dir}")
+        log(f"  博主最终目录: {self.final_blogger_dir}")
+        self._final_base.mkdir(parents=True, exist_ok=True)
+        self.final_blogger_dir.mkdir(parents=True, exist_ok=True)
+        video_result = self._move_dir(self.temp_video_dir, self.final_video_dir, "视频")
+        image_result = self._move_dir(self.temp_image_dir, self.final_image_dir, "图片")
+        # 清理空的临时子目录与博主临时目录（博主文件夹整体移动完成）
+        for d in (self.temp_video_dir, self.temp_image_dir, self.temp_blogger_dir):
+            if d is None or not d.exists():
+                continue
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        log(f"  博主文件夹已整体移动至: {self.final_blogger_dir}")
+        return {"video": video_result, "image": image_result}
+
+
+async def batch_scrape(url_list: list[str], skipped_count: int, original_db: str,
+                       blogger_folder: str = "") -> None:
+    """批量抓取作品链接（复用 scraper.py 的存储、去重、下载管线）。
+
+    blogger_folder 非空时，文件按 {博主名}/videos 与 {博主名}/images 组织，
+    抓取完成后将博主文件夹整体移动到最终目录 D:\\TMP\\douyin 下。
+    """
     if not url_list:
         log("\n  没有需要抓取的新作品（全部已处理或已跳过）")
         return
@@ -701,8 +796,11 @@ async def batch_scrape(url_list: list[str], skipped_count: int, original_db: str
 
         log(f"\n共 {len(url_list)} 个新作品待处理\n")
 
-        storage = FileStorageManager()
+        storage = BloggerFileStorageManager(blogger_folder=blogger_folder or None)
         storage.setup()
+        if storage.blogger_folder:
+            log(f"  博主临时目录: {storage.temp_blogger_dir}")
+            log(f"  博主最终目录: {storage.final_blogger_dir}")
         md5_registry, video_hash_registry, image_hash_registry = (
             scraper_module._scan_dedup_registry(storage)
         )
@@ -760,19 +858,71 @@ async def batch_scrape(url_list: list[str], skipped_count: int, original_db: str
 # 主入口
 # ============================================================
 
-def _read_links_file(path: Path) -> list[str]:
+def _read_links_file(path: Path) -> tuple[list[str], dict]:
+    """读取作品链接文件，返回 (links, meta)。
+
+    支持文件头部的元信息注释行，如：
+        # author: 雪魅
+        # sec_uid: MS4wLjABAAAA...
+        # homepage: https://www.douyin.com/user/...
+    """
     if not path.exists():
         log(f"  ⚠️ 作品链接文件不存在: {path}")
-        return []
+        return [], {}
     links = []
+    meta: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
-        if not line or line.startswith("#"):
+        if not line:
+            continue
+        if line.startswith("#"):
+            m = re.match(r"#\s*([A-Za-z_]+)\s*[:=]\s*(.+)", line)
+            if m:
+                meta[m.group(1).lower()] = m.group(2).strip()
             continue
         m = re.match(r"https?://[^\s]+", line)
         if m:
             links.append(m.group(0))
-    return links
+    return links, meta
+
+
+def _safe_blogger_folder(name: str) -> str:
+    """把博主昵称转为 Windows 合法文件夹名"""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]', "", name or "")
+    cleaned = cleaned.strip().strip(". ")
+    if not cleaned:
+        return "未知博主"
+    return cleaned[:50].rstrip(". ")
+
+
+def _resolve_blogger_name_from_db(db: DBUtils, url_list: list[str]) -> str:
+    """从历史数据库记录中反查博主昵称（兼容旧版无元信息头的链接文件）"""
+    conn = sqlite3.connect(db.db_file, timeout=10)
+    try:
+        for url in url_list:
+            aweme_id = _extract_aweme_id(url)
+            if not aweme_id:
+                continue
+            like = f"%{aweme_id}%"
+            row = conn.execute(
+                "SELECT album_name FROM details_page WHERE url LIKE ? AND album_name != '' LIMIT 1",
+                (like,),
+            ).fetchone()
+            if row and row[0]:
+                return str(row[0]).strip()
+            row = conn.execute(
+                "SELECT d.album_name FROM details_page_final_url f "
+                "JOIN details_page d ON d.url = f.short_url "
+                "WHERE f.final_url LIKE ? AND d.album_name != '' LIMIT 1",
+                (like,),
+            ).fetchone()
+            if row and row[0]:
+                return str(row[0]).strip()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return ""
 
 
 async def async_main(args) -> None:
@@ -824,18 +974,23 @@ async def async_main(args) -> None:
 
     # 采集作品链接
     works: list[dict] = []
+    blogger_name = ""
     if args.from_links:
-        links = _read_links_file(Path(args.links_file))
+        links, meta = _read_links_file(Path(args.links_file))
+        blogger_name = meta.get("author", "")
         works = [
             {"aweme_id": _extract_aweme_id(u), "url": u, "kind": "note" if "/note/" in u else "video"}
             for u in links
         ]
         log(f"  从链接文件读取到 {len(works)} 个作品: {args.links_file}")
+        if blogger_name:
+            log(f"  链接文件标记博主: {blogger_name}")
     else:
         if not sec_uid and "/user/" not in homepage_url:
             log("  ⚠️ 未能从输入链接解析出用户主页 sec_uid，无法采集作品")
             return
-        works = await collect_works(
+        author_name = ""
+        works, author_name = await collect_works(
             homepage_url, db,
             max_works=args.max_works,
             max_scrolls=args.max_scrolls,
@@ -844,16 +999,24 @@ async def async_main(args) -> None:
             log("  ⚠️ 未采集到作品，可能登录已失效，尝试重新扫码登录...")
             saved = await interactive_login(db, timeout=args.login_timeout)
             if saved:
-                works = await collect_works(
+                works, author_name = await collect_works(
                     homepage_url, db,
                     max_works=args.max_works,
                     max_scrolls=args.max_scrolls,
                 )
+        blogger_name = author_name or ""
         if works:
             links_file = Path(args.links_file)
             links_file.parent.mkdir(parents=True, exist_ok=True)
+            header = []
+            if blogger_name:
+                header.append(f"# author: {blogger_name}")
+            if sec_uid:
+                header.append(f"# sec_uid: {sec_uid}")
+            if homepage_url:
+                header.append(f"# homepage: {homepage_url}")
             links_file.write_text(
-                "\n".join(w["url"] for w in works) + "\n", encoding="utf-8"
+                "\n".join(header + [w["url"] for w in works]) + "\n", encoding="utf-8"
             )
             log(f"  作品链接已写入: {links_file}")
             for i, w in enumerate(works[:5], 1):
@@ -871,6 +1034,16 @@ async def async_main(args) -> None:
         return
 
     url_list = [w["url"] for w in works]
+    if not blogger_name:
+        blogger_name = _resolve_blogger_name_from_db(db, url_list)
+        if blogger_name:
+            log(f"  从历史数据库解析博主名: {blogger_name}")
+    blogger_folder = _safe_blogger_folder(blogger_name)
+    if blogger_name:
+        log(f"  博主文件夹名: {blogger_folder}")
+    else:
+        log(f"  ⚠️ 未解析到博主名，使用默认文件夹名: {blogger_folder}")
+
     # 先恢复上次异常中断遗留的本地库数据，确保过滤“已处理作品”时数据是最新的
     try:
         SyncManager(db.db_file, PROJECT_ROOT / "data").recover_pending()
@@ -882,7 +1055,7 @@ async def async_main(args) -> None:
     if args.max_works:
         pending = pending[:args.max_works]
 
-    await batch_scrape(pending, skipped_count, db.db_file)
+    await batch_scrape(pending, skipped_count, db.db_file, blogger_folder)
 
 
 def parse_args() -> argparse.Namespace:
