@@ -71,14 +71,15 @@ from playwright._impl._errors import TargetClosedError
 
 from config import CHROME_PATH
 from common.logger import log
-from common.utils import normalize_url
+from common.utils import normalize_url, scan_existing_md5s
+from common.video_dedup import VideoDedupChecker
+from common.image_dedup import ImageDedupChecker
 from core.browser_manager import BrowserManager
 from core.file_storage import FileStorageManager
 from core.url_processor import UrlProcessor
 from data.db_sync_manager import SyncManager
 from data.db_utils import DBUtils, FileLock
 from entity.scrape_stats import ScrapeStats
-import scraper as scraper_module
 
 # ============================================================
 # 常量
@@ -305,9 +306,17 @@ def _extract_sec_uid(url: str) -> str:
 
 
 def _extract_aweme_id(url: str) -> str:
-    """从作品链接中提取作品 aweme_id"""
-    m = re.search(r"/(?:video|note)/(\d{15,22})", url or "")
-    return m.group(1) if m else ""
+    """从作品链接中提取作品 aweme_id（兼容 video/note/slides 及 modal_id 参数）"""
+    if not url:
+        return ""
+    for pattern in (
+        r"/(?:video|note|slides)/(\d{15,22})",
+        r"[?&](?:modal_id|aweme_id)=(\d{15,22})",
+    ):
+        m = re.search(pattern, url)
+        if m:
+            return m.group(1)
+    return ""
 
 
 def _resolve_redirect_chain(url: str) -> str:
@@ -666,8 +675,8 @@ def _is_aweme_processed(db: DBUtils, aweme_id: str) -> bool:
             if row:
                 return True
         row = conn.execute(
-            "SELECT 1 FROM details_page_final_url WHERE final_url LIKE ? LIMIT 1",
-            (like,),
+            "SELECT 1 FROM details_page_final_url WHERE final_url LIKE ? OR short_url LIKE ? LIMIT 1",
+            (like, like),
         ).fetchone()
         return row is not None
     except Exception:
@@ -676,25 +685,140 @@ def _is_aweme_processed(db: DBUtils, aweme_id: str) -> bool:
         conn.close()
 
 
+def _check_url_in_db(db: DBUtils, url: str) -> str:
+    """链接级去重检查，返回已处理原因；返回空字符串表示未处理。
+
+    依次检查：
+      1. details_page（成功记录）URL 精确匹配
+      2. details_page_skipped（跳过记录）URL 精确匹配
+      3. details_page_final_url（长链接映射）精确匹配
+      4. 按作品 aweme_id 匹配三张表（兼容短链接/带 query 参数的长链接历史记录）
+    """
+    normalized = normalize_url(url)
+    if db.get_info(normalized):
+        return "details_page 已处理"
+    if db.get_skipped_info(normalized):
+        return "details_page_skipped 已跳过"
+    if db.get_by_final_url(normalized):
+        return "details_page_final_url 已处理"
+    aweme_id = _extract_aweme_id(normalized)
+    if aweme_id and _is_aweme_processed(db, aweme_id):
+        return "作品ID历史记录已处理"
+    return ""
+
+
 def filter_pending_urls(db: DBUtils, url_list: list[str]) -> tuple[list[str], int]:
-    """过滤掉数据库中已处理的 URL，返回 (待抓取列表, 跳过数量)"""
+    """链接级去重：过滤掉数据库中已处理的 URL，返回 (待抓取列表, 跳过数量)"""
     pending = []
     skipped = 0
     seen = set()
+    reasons: dict[str, int] = {}
     for url in url_list:
         normalized = normalize_url(url)
         if normalized in seen:
+            skipped += 1
             continue
         seen.add(normalized)
-        if db.get_info(normalized) or db.get_skipped_info(normalized) or db.get_by_final_url(normalized):
+        reason = _check_url_in_db(db, normalized)
+        if reason:
             skipped += 1
-            continue
-        aweme_id = _extract_aweme_id(normalized)
-        if aweme_id and _is_aweme_processed(db, aweme_id):
-            skipped += 1
+            reasons[reason] = reasons.get(reason, 0) + 1
+            log(f"  跳过({reason}): {normalized}", "debug")
             continue
         pending.append(normalized)
+    if reasons:
+        detail = ", ".join(f"{k}={v}" for k, v in reasons.items())
+        log(f"  链接级去重命中: {detail}")
     return pending, skipped
+
+
+def _unique_dirs(*dirs) -> list[Path]:
+    """去重后的目录列表（保持顺序，跳过 None/空值，Windows 路径不区分大小写）"""
+    result: list[Path] = []
+    seen: set[str] = set()
+    for d in dirs:
+        if not d:
+            continue
+        p = Path(d)
+        key = str(p).rstrip("\\/").lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(p)
+    return result
+
+
+def _blogger_scan_dirs(storage: "BloggerFileStorageManager") -> tuple[list[Path], list[Path]]:
+    """批量抓取专用：汇总所有需要参与媒体去重的目录。
+
+    除当前博主的最终/临时目录与配置的历史下载目录外，还扫描最终根目录
+    D:\\TMP\\douyin 下所有博主文件夹的 videos/images（以及旧平铺目录），
+    避免跨博主/历史目录的重复文件漏检。
+    """
+    import config
+
+    image_candidates: list = [
+        storage.final_image_dir,
+        storage.temp_image_dir,
+        getattr(config, "DOWNLOAD_IMAGE_DIR", None),
+    ]
+    video_candidates: list = [
+        storage.final_video_dir,
+        storage.temp_video_dir,
+        getattr(config, "DOWNLOAD_VIDEO_DIR", None),
+    ]
+    final_base = getattr(storage, "_final_base", None)
+    if final_base and final_base.exists():
+        for sub in final_base.iterdir():
+            if not sub.is_dir():
+                continue
+            if sub.name == "videos":
+                video_candidates.append(sub)
+            elif sub.name == "images":
+                image_candidates.append(sub)
+            else:
+                v_dir = sub / "videos"
+                i_dir = sub / "images"
+                if v_dir.is_dir():
+                    video_candidates.append(v_dir)
+                if i_dir.is_dir():
+                    image_candidates.append(i_dir)
+    return _unique_dirs(*image_candidates), _unique_dirs(*video_candidates)
+
+
+def _scan_batch_dedup_registry(storage: "BloggerFileStorageManager"):
+    """批量抓取专用媒体去重注册表扫描（覆盖所有博主目录）。"""
+    import config
+
+    log("\n[0/6] 扫描已有文件 MD5（含所有博主目录），用于去重...")
+    image_dirs, video_dirs = _blogger_scan_dirs(storage)
+    log(f"  图片扫描源({len(image_dirs)}):")
+    for d in image_dirs:
+        log(f"    - {d}")
+    log(f"  视频扫描源({len(video_dirs)}):")
+    for d in video_dirs:
+        log(f"    - {d}")
+
+    md5_registry: set[str] = set()
+    for d in video_dirs + image_dirs:
+        md5_registry |= scan_existing_md5s(d)
+    log(f"  已有 {len(md5_registry)} 个文件，将跳过重复下载")
+
+    video_dedup = VideoDedupChecker()
+    video_hash_registry: dict[str, list[str]] = {}
+    video_cache_dir = getattr(config, "DOUYIN_DIR", None)
+    for d in video_dirs:
+        video_hash_registry.update(video_dedup.scan_existing(d, cache_dir=video_cache_dir))
+    log(f"  视频 pHash 注册表合计 {len(video_hash_registry)} 条（{len(video_dirs)} 个目录）")
+
+    image_dedup = ImageDedupChecker()
+    image_hash_registry: dict[str, str] = {}
+    for d in image_dirs:
+        image_hash_registry.update(image_dedup.scan_existing(d))
+    log(f"  图片 pHash 注册表合计 {len(image_hash_registry)} 条（{len(image_dirs)} 个目录）")
+    if not image_dedup.available:
+        log("  ⚠️ 图片 pHash 不可用，本次相似图片去重（保留较大/清晰）不会生效！", "error")
+    return md5_registry, video_hash_registry, image_hash_registry
 
 
 class BloggerFileStorageManager(FileStorageManager):
@@ -764,12 +888,19 @@ class BloggerFileStorageManager(FileStorageManager):
         return {"video": video_result, "image": image_result}
 
 
-async def batch_scrape(url_list: list[str], skipped_count: int, original_db: str,
-                       blogger_folder: str = "") -> None:
-    """批量抓取作品链接（复用 scraper.py 的存储、去重、下载管线）。
+async def batch_scrape(url_list: list[str], original_db: str,
+                       blogger_folder: str = "", max_works: int = 0) -> None:
+    """批量抓取作品链接（复用 scraper.py 的存储、下载管线 + 独立链接级去重）。
 
     blogger_folder 非空时，文件按 {博主名}/videos 与 {博主名}/images 组织，
     抓取完成后将博主文件夹整体移动到最终目录 D:\\TMP\\douyin 下。
+
+    去重与落库（全部在进程锁内执行）：
+      1. recover_pending() 先把上次中断遗留的本地库新增记录合并回源库
+      2. filter_pending_urls() 基于恢复后的源库做链接级去重（URL / 长链接 / 作品ID）
+      3. 拷贝本地临时库；每处理完一个 URL 由 UrlProcessor 立即写入本地库
+      4. 处理前逐个 URL 再次核对本地库，避免同一批次内重复抓取
+      5. 结束时 merge_to_original() 合并回源库；异常中断下次启动自动恢复
     """
     if not url_list:
         log("\n  没有需要抓取的新作品（全部已处理或已跳过）")
@@ -783,26 +914,36 @@ async def batch_scrape(url_list: list[str], skipped_count: int, original_db: str
         return
 
     sync_mgr = SyncManager(original_db, data_dir)
-    sync_mgr.recover_pending()
     temp_db = None
     import config
 
     try:
+        # 1) 进程锁内恢复上次中断遗留的本地库数据，避免并发时误恢复其他进程正在写的库
+        sync_mgr.recover_pending()
+
+        # 2) 链接级去重：基于恢复后的源库过滤已处理/已跳过/长链接/同作品ID记录
+        pending, skipped_count = filter_pending_urls(DBUtils(original_db), url_list)
+        if max_works:
+            pending = pending[:max_works]
+        log(f"\n  作品总数 {len(url_list)}，已处理跳过 {skipped_count}，待抓取 {len(pending)}")
+        if not pending:
+            log("  没有需要抓取的新作品（全部已处理或已跳过）")
+            return
+
+        total_pending = len(pending)
         temp_db = sync_mgr.copy_to_local()
         config.DB_FILE = temp_db
 
-        log(f"\n共 {len(url_list)} 个新作品待处理\n")
+        log(f"\n共 {total_pending} 个新作品待处理\n")
 
         storage = BloggerFileStorageManager(blogger_folder=blogger_folder or None)
         storage.setup()
         if storage.blogger_folder:
             log(f"  博主临时目录: {storage.temp_blogger_dir}")
             log(f"  博主最终目录: {storage.final_blogger_dir}")
-        md5_registry, video_hash_registry, image_hash_registry = (
-            scraper_module._scan_dedup_registry(storage)
-        )
+        md5_registry, video_hash_registry, image_hash_registry = _scan_batch_dedup_registry(storage)
 
-        stats = ScrapeStats(url_total=len(url_list))
+        stats = ScrapeStats(url_total=total_pending)
         processor = UrlProcessor(
             db=DBUtils(),
             md5_registry=md5_registry,
@@ -812,31 +953,45 @@ async def batch_scrape(url_list: list[str], skipped_count: int, original_db: str
             temp_image_dir=storage.temp_image_dir,
         )
 
+        extra_skipped = 0
         async with BrowserManager(headless=True, use_cookies=True) as bm:
             last_final_url = None
-            for url_idx, target_url in enumerate(url_list, 1):
+            for url_idx, target_url in enumerate(pending, 1):
+                # 链接级去重：逐个 URL 处理前再次核对本地库（含本次已处理的 URL、长链接与作品 ID）
+                dup_reason = _check_url_in_db(DBUtils(), target_url)
+                if dup_reason:
+                    extra_skipped += 1
+                    log(f"\n  [{url_idx}/{total_pending}] 跳过({dup_reason}): {target_url}")
+                    continue
                 try:
                     ctx, last_final_url = await processor.process(
                         page=bm.page,
                         target_url=target_url,
                         url_idx=url_idx,
-                        url_total=len(url_list),
+                        url_total=total_pending,
                         collected_requests=bm.collected_requests,
                         detail_responses=bm.detail_responses,
                         stats=stats,
                         last_final_url=last_final_url,
                     )
                 except ConnectionError:
-                    log(f"\n  ⚠️ 浏览器连接断开，停止处理剩余 {len(url_list) - url_idx} 个 URL")
+                    log(f"\n  ⚠️ 浏览器连接断开，停止处理剩余 {total_pending - url_idx} 个 URL")
                     break
                 except TargetClosedError:
-                    log(f"\n  ⚠️ 浏览器页面被关闭或崩溃，停止处理剩余 {len(url_list) - url_idx} 个 URL")
+                    log(f"\n  ⚠️ 浏览器页面被关闭或崩溃，停止处理剩余 {total_pending - url_idx} 个 URL")
                     break
                 if ctx is None:
                     continue
+                # 每个作品处理完即落库（details_page 或 details_page_skipped），这里做一次确认
+                normalized_target = normalize_url(target_url)
+                check_db = DBUtils()
+                if check_db.get_info(normalized_target) or check_db.get_skipped_info(normalized_target):
+                    log(f"  链接已记录到数据库: {normalized_target}")
+                else:
+                    log(f"  ⚠️ 未找到链接的数据库记录: {normalized_target}", "warning")
 
         storage.move_all_to_final()
-        stats.skipped_url_count = skipped_count
+        stats.skipped_url_count = skipped_count + extra_skipped
         stats.print_final_summary("user_home")
 
     finally:
@@ -1041,18 +1196,7 @@ async def async_main(args) -> None:
     else:
         log(f"  ⚠️ 未解析到博主名，使用默认文件夹名: {blogger_folder}")
 
-    # 先恢复上次异常中断遗留的本地库数据，确保过滤“已处理作品”时数据是最新的
-    try:
-        SyncManager(db.db_file, PROJECT_ROOT / "data").recover_pending()
-    except Exception as e:
-        log(f"  ⚠️ 恢复上次未完成合并失败（忽略）: {e}")
-    pending, skipped_count = filter_pending_urls(db, url_list)
-    log(f"\n  作品总数 {len(url_list)}，已处理跳过 {skipped_count}，待抓取 {len(pending)}")
-
-    if args.max_works:
-        pending = pending[:args.max_works]
-
-    await batch_scrape(pending, skipped_count, db.db_file, blogger_folder)
+    await batch_scrape(url_list, db.db_file, blogger_folder, args.max_works)
 
 
 def parse_args() -> argparse.Namespace:

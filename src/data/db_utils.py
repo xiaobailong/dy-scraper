@@ -5,7 +5,96 @@ import os
 import sqlite3
 import time
 import random
+import re
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
+
+
+# 抖音作品 URL 中的作品 ID（兼容 /video/ /note/ /slides/ 以及 modal_id/aweme_id 参数）
+_DOUYIN_WORK_PATH_RE = re.compile(r"/(video|note|slides)/(\d{15,22})")
+_DOUYIN_WORK_QUERY_RE = re.compile(r"[?&](?:modal_id|aweme_id)=(\d{15,22})")
+
+
+def extract_douyin_aweme_id(url: str) -> str:
+    """从抖音作品链接中提取作品 aweme_id，取不到返回空字符串"""
+    if not url:
+        return ""
+    m = _DOUYIN_WORK_PATH_RE.search(url)
+    if m:
+        return m.group(2)
+    m = _DOUYIN_WORK_QUERY_RE.search(url)
+    return m.group(1) if m else ""
+
+
+def canonicalize_douyin_final_url(url: str) -> str:
+    """规范化抖音作品最终地址，去掉 tracking query 等变体，统一用于去重比对。
+
+    例：
+      https://www.douyin.com/video/1234567890123456789?previous_page=app_code_link
+      -> https://www.douyin.com/video/1234567890123456789
+    非抖音作品 URL 原样返回。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return raw
+    try:
+        host = (urlparse(raw).netloc or "").lower()
+    except Exception:
+        host = ""
+    if "douyin.com" not in host:
+        return raw
+    m = _DOUYIN_WORK_PATH_RE.search(raw)
+    if m:
+        kind = m.group(1)
+        if kind == "slides":
+            kind = "note"
+        return f"https://www.douyin.com/{kind}/{m.group(2)}"
+    m = _DOUYIN_WORK_QUERY_RE.search(raw)
+    if m:
+        return f"https://www.douyin.com/video/{m.group(1)}"
+    return raw
+
+
+def _find_final_url_row(cursor, final_url: str) -> dict | None:
+    """在 details_page_final_url 中查找最终地址记录。
+
+    优先精确匹配；再按规范化地址匹配；最后按作品 aweme_id 匹配，
+    以兼容历史记录中带 query 参数的最终地址与 /video/ /note/ 等价地址。
+    """
+    raw = (final_url or "").strip()
+    if not raw:
+        return None
+    cursor.execute(
+        "SELECT final_url, short_url, create_time FROM details_page_final_url WHERE final_url=?",
+        (raw,),
+    )
+    row = cursor.fetchone()
+    if row:
+        return {"short_url": row[1], "create_time": row[2]}
+
+    canonical = canonicalize_douyin_final_url(raw)
+    if canonical and canonical != raw:
+        cursor.execute(
+            "SELECT final_url, short_url, create_time FROM details_page_final_url WHERE final_url=?",
+            (canonical,),
+        )
+        row = cursor.fetchone()
+        if row:
+            return {"short_url": row[1], "create_time": row[2]}
+
+    aweme_id = extract_douyin_aweme_id(raw)
+    if aweme_id:
+        like = f"%{aweme_id}%"
+        cursor.execute(
+            "SELECT final_url, short_url, create_time FROM details_page_final_url "
+            "WHERE final_url LIKE ? OR short_url LIKE ?",
+            (like, like),
+        )
+        for existing_final, short_url, create_time in cursor.fetchall():
+            if (extract_douyin_aweme_id(existing_final) == aweme_id
+                    or extract_douyin_aweme_id(short_url) == aweme_id):
+                return {"short_url": short_url, "create_time": create_time}
+    return None
 
 
 class FileLock:
@@ -266,30 +355,20 @@ class DBUtils:
             conn.close()
 
     def is_final_url_exist(self, final_url: str) -> bool:
-        """检查最终跳转地址是否已被处理过"""
-        conn, cursor = self._connect()
-        try:
-            cursor.execute(
-                "SELECT 1 FROM details_page_final_url WHERE final_url=?",
-                (final_url.strip(),)
-            )
-            return cursor.fetchone() is not None
-        finally:
-            cursor.close()
-            conn.close()
+        """检查最终跳转地址是否已被处理过（兼容 query 参数与作品 ID 等价地址）"""
+        return self.get_by_final_url(final_url) is not None
 
     def get_by_final_url(self, final_url: str) -> dict | None:
-        """查询长链接的处理记录，返回 {short_url, create_time} 或 None"""
+        """查询长链接的处理记录，返回 {short_url, create_time} 或 None。
+
+        兼容：
+          - 历史记录中带 query 参数的 final_url（如 ?previous_page=...）
+          - 无 query 的标准作品地址
+          - 同一作品 ID 的 /video/、/note/、/slides/ 地址
+        """
         conn, cursor = self._connect()
         try:
-            cursor.execute(
-                "SELECT short_url, create_time FROM details_page_final_url WHERE final_url=?",
-                (final_url.strip(),)
-            )
-            row = cursor.fetchone()
-            if row:
-                return {"short_url": row[0], "create_time": row[1]}
-            return None
+            return _find_final_url_row(cursor, final_url)
         finally:
             cursor.close()
             conn.close()
@@ -299,20 +378,18 @@ class DBUtils:
         beijing_time = (datetime.utcnow() + timedelta(hours=8)).strftime(
             "%Y-%m-%d %H:%M:%S"
         )
+        stored_final = canonicalize_douyin_final_url(final_url)
         def _do_write():
             with self.lock_db():
                 conn, cursor = self._connect()
                 try:
-                    cursor.execute(
-                        "SELECT 1 FROM details_page_final_url WHERE final_url=?",
-                        (final_url.strip(),)
-                    )
-                    if cursor.fetchone():
+                    # 精确匹配与作品 ID 等价去重，避免同一作品因 query 差异重复写入
+                    if _find_final_url_row(cursor, stored_final):
                         return
                     cursor.execute(
                         "INSERT INTO details_page_final_url (final_url, short_url, create_time) "
                         "VALUES (?, ?, ?)",
-                        (final_url.strip(), short_url.strip(), beijing_time),
+                        (stored_final, short_url.strip(), beijing_time),
                     )
                     conn.commit()
                 finally:
