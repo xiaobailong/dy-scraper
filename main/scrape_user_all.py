@@ -34,18 +34,15 @@
 import os
 import sys
 
-# 用 pythonw.exe（无控制台窗口）启动时 stdout/stderr 为 None，兜底重定向到日志文件
+# 用 pythonw.exe（无控制台窗口）启动时 stdout/stderr 为 None，
+# 重定向到空设备即可；日志统一由 common.logger 的按日文件处理器写入
+# logs/YYYY-MM-DD.log（并自动清理 7 天前的旧日志）
 if sys.stdout is None or sys.stderr is None:
-    _log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
-    try:
-        os.makedirs(_log_dir, exist_ok=True)
-        _fallback_log = open(os.path.join(_log_dir, "scrape_user_all.log"), "a", encoding="utf-8")
-    except Exception:
-        _fallback_log = open(os.devnull, "w", encoding="utf-8")
+    _null_stream = open(os.devnull, "w", encoding="utf-8")
     if sys.stdout is None:
-        sys.stdout = _fallback_log
+        sys.stdout = _null_stream
     if sys.stderr is None:
-        sys.stderr = _fallback_log
+        sys.stderr = _null_stream
 
 # 后台进程日志重定向到文件时，强制使用 UTF-8，避免 emoji/中文编码失败
 for _stream in (sys.stdout, sys.stderr):
