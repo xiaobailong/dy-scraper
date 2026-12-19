@@ -24,6 +24,9 @@ _FFMPEG_EXE = "ffmpeg"
 _FFPROBE_EXE = "ffprobe"
 _FFMPEG_AVAILABLE = False
 
+# 以 pythonw.exe 无控制台方式运行时，子进程（ffmpeg/ffprobe）不创建控制台窗口
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 # 指纹算法版本号
 _SCHEMA_VERSION = 3
 
@@ -51,9 +54,11 @@ def _init_ffmpeg() -> None:
     except Exception:
         pass
     try:
-        r = subprocess.run(["ffmpeg", "-version"], capture_output=True, timeout=5)
+        r = subprocess.run(["ffmpeg", "-version"], capture_output=True, timeout=5,
+                           creationflags=_NO_WINDOW_FLAGS)
         if r.returncode == 0:
-            r2 = subprocess.run(["ffprobe", "-version"], capture_output=True, timeout=5)
+            r2 = subprocess.run(["ffprobe", "-version"], capture_output=True, timeout=5,
+                                creationflags=_NO_WINDOW_FLAGS)
             if r2.returncode == 0:
                 _FFMPEG_AVAILABLE = True
     except Exception:
@@ -91,6 +96,7 @@ class VideoDedupChecker:
                 [_FFPROBE_EXE, "-v", "error", "-show_entries", "format=duration",
                  "-of", "default=noprint_wrappers=1:nokey=1", str(file_path)],
                 capture_output=True, text=True, timeout=15,
+                creationflags=_NO_WINDOW_FLAGS,
             )
             if result.returncode == 0:
                 return float(result.stdout.strip())
@@ -107,6 +113,7 @@ class VideoDedupChecker:
                 [_FFMPEG_EXE, "-ss", str(time_sec), "-i", str(file_path),
                  "-vframes", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
                 capture_output=True, timeout=30,
+                creationflags=_NO_WINDOW_FLAGS,
             )
             if result.returncode == 0 and result.stdout:
                 return result.stdout

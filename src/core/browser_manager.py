@@ -26,11 +26,13 @@ class BrowserManager:
             # bm.collected_requests / bm.detail_responses 自动收集
     """
 
-    def __init__(self):
+    def __init__(self, headless: bool = True, use_cookies: bool = True):
         self._playwright = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
+        self._headless = headless
+        self._use_cookies = use_cookies
         self.collected_requests: list[dict] = []
         self.detail_responses: list[dict] = []
 
@@ -45,7 +47,7 @@ class BrowserManager:
         self._playwright = await async_playwright().start()
 
         launch_kwargs: dict = {
-            "headless": True,
+            "headless": self._headless,
             "args": [
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
@@ -64,6 +66,8 @@ class BrowserManager:
                        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             viewport={"width": 1280, "height": 800},
         )
+        if self._use_cookies:
+            await self._inject_saved_cookies()
         self._page = await self._context.new_page()
 
         # 注入反检测脚本
@@ -82,6 +86,45 @@ class BrowserManager:
         }))
 
         return self
+
+    async def _inject_saved_cookies(self) -> None:
+        """从数据库 cookies 表加载抖音 cookies 注入上下文（失败仅告警，不阻断抓取）"""
+        try:
+            import time
+            from data.db_utils import DBUtils
+
+            raw_cookies = DBUtils().get_cookies(".douyin.com")
+            if not raw_cookies:
+                return
+            now = time.time()
+            cookies = []
+            same_site_map = {"strict": "Strict", "lax": "Lax", "none": "None"}
+            for c in raw_cookies:
+                name = c.get("name") or ""
+                if not name:
+                    continue
+                expires = c.get("expires")
+                if isinstance(expires, (int, float)) and 0 < expires < now:
+                    continue
+                cookie = {
+                    "name": name,
+                    "value": c.get("value") or "",
+                    "domain": c.get("domain") or ".douyin.com",
+                    "path": c.get("path") or "/",
+                    "secure": bool(c.get("secure")),
+                    "httpOnly": bool(c.get("httpOnly")),
+                }
+                same_site = same_site_map.get(str(c.get("sameSite") or "").strip().lower())
+                if same_site:
+                    cookie["sameSite"] = same_site
+                if isinstance(expires, (int, float)) and expires > 0:
+                    cookie["expires"] = float(expires)
+                cookies.append(cookie)
+            if cookies:
+                await self._context.add_cookies(cookies)
+                log(f"  已注入 {len(cookies)} 条数据库 cookies")
+        except Exception as e:
+            log(f"  注入数据库 cookies 失败（忽略）: {e}")
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         log("\n关闭浏览器...")

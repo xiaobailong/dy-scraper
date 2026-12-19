@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 _CURL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
+# 以 pythonw.exe 无控制台方式运行时，子进程（curl）不创建控制台窗口，
+# 否则每次下载都会弹出黑框闪烁
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 def _curl_bin() -> str:
     return shutil.which("curl.exe") or shutil.which("curl") or "curl.exe"
@@ -64,7 +68,8 @@ def download_file_sync(url: str, save_path: Path, referer: str = "",
             cmd += ["-e", referer]
         cmd.append(url)
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=360,
+                              creationflags=_NO_WINDOW_FLAGS)
         if proc.returncode != 0 or not tmp_path.exists():
             if tmp_path.exists():
                 safe_unlink(tmp_path)
