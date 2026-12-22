@@ -7,10 +7,13 @@
 from typing import Callable
 
 
-# 抖音详情 API 的 URL 路径特征
+# 抖音详情相关 API 的 URL 路径特征
+# 说明：图文(note)详情页已不再返回 detail/note 接口，页面通过
+# /aweme/v1/web/aweme/post/（作者作品列表）加载当前作品，因此一并收集
 DOUYIN_DETAIL_API_PATTERNS = [
     "/aweme/v1/web/aweme/detail/",
     "/aweme/v1/web/note/",
+    "/aweme/v1/web/aweme/post/",
 ]
 
 

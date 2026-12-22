@@ -227,6 +227,7 @@ class DBUtils:
         self._init_config_table()
         self._init_cookies_table()
         self._init_final_url_table()
+        self._init_album_table()
 
     def lock_db(self, timeout: float = 60) -> FileLock:
         """获取数据库写锁，用于阻止其他进程同时写入。返回上下文管理器。"""
@@ -353,6 +354,124 @@ class DBUtils:
         finally:
             cursor.close()
             conn.close()
+
+    def _init_album_table(self) -> None:
+        """确保 album 表存在（唯一的博主主页维护表，合并了 album_info / album_refresh_history）"""
+        conn, cursor = self._connect()
+        try:
+            cursor.execute("PRAGMA table_info(album)")
+            columns = [col[1] for col in cursor.fetchall()]
+            if not columns:
+                cursor.execute("""
+                    CREATE TABLE album (
+                        name TEXT,
+                        path_name TEXT,
+                        album_url TEXT,
+                        album_collection_url TEXT,
+                        remark TEXT,
+                        create_time TEXT,
+                        update_time TEXT,
+                        album_code TEXT,
+                        is_refresh INTEGER DEFAULT 0,
+                        date_id TEXT DEFAULT ''
+                    )
+                """)
+                conn.commit()
+            elif "date_id" not in columns:
+                cursor.execute("ALTER TABLE album ADD COLUMN date_id TEXT DEFAULT ''")
+                conn.commit()
+        finally:
+            cursor.close()
+            conn.close()
+
+    def upsert_album(
+        self,
+        name: str = "",
+        path_name: str = "",
+        album_url: str = "",
+        album_collection_url: str = "",
+        album_code: str = "",
+        remark: str | None = None,
+        date_id: str = "",
+    ) -> str:
+        """维护 album 表（采集/刷新过的博主主页，单表统一维护）：按 album_url 去重。
+
+        字段口径：
+          name/path_name    博主昵称 / 保存文件夹名
+          album_url         抖音主页地址
+          album_collection_url  主页分享短链
+          album_code        主播编码（抖音号 unique_id 优先，空则 short_id）
+          date_id           刷新日期（YYYY-MM-DD，默认取当天北京时间）
+          update_time       最近维护时间；create_time/remark/is_refresh 保持原值
+
+        已存在：非空字段才覆盖，date_id/update_time 总是刷新为本次值；
+        不存在：插入新记录，is_refresh 默认 0。
+        返回 'inserted' 或 'updated'。
+        """
+        album_url = (album_url or "").strip()
+        if not album_url:
+            raise ValueError("album_url 不能为空")
+        name = (name or "").strip()
+        path_name = (path_name or "").strip()
+        album_collection_url = (album_collection_url or "").strip()
+        album_code = (album_code or "").strip()
+        beijing_now = datetime.utcnow() + timedelta(hours=8)
+        beijing_time = beijing_now.strftime("%Y-%m-%d %H:%M:%S")
+        date_id = (date_id or "").strip() or beijing_now.strftime("%Y-%m-%d")
+
+        def _do_write():
+            with self.lock_db():
+                conn, cursor = self._connect()
+                try:
+                    cursor.execute(
+                        "SELECT rowid, name, path_name, album_code, album_collection_url "
+                        "FROM album WHERE album_url=?",
+                        (album_url,),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        rowid, old_name, old_path, old_code, old_collection = row
+                        new_name = name or (old_name or "")
+                        new_path = path_name or (old_path or "") or new_name
+                        new_code = album_code or (old_code or "")
+                        new_collection = album_collection_url or old_collection
+                        cursor.execute(
+                            "UPDATE album SET name=?, path_name=?, album_code=?, "
+                            "album_collection_url=?, date_id=?, update_time=? WHERE rowid=?",
+                            (
+                                new_name,
+                                new_path,
+                                new_code,
+                                new_collection,
+                                date_id,
+                                beijing_time,
+                                rowid,
+                            ),
+                        )
+                        conn.commit()
+                        return "updated"
+                    cursor.execute(
+                        "INSERT INTO album (name, path_name, album_url, album_collection_url, "
+                        "remark, create_time, update_time, album_code, is_refresh, date_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                        (
+                            name,
+                            path_name or name,
+                            album_url,
+                            album_collection_url or None,
+                            "" if remark is None else remark,
+                            beijing_time,
+                            beijing_time,
+                            album_code,
+                            date_id,
+                        ),
+                    )
+                    conn.commit()
+                    return "inserted"
+                finally:
+                    cursor.close()
+                    conn.close()
+        return self._retry_write(_do_write)
 
     def is_final_url_exist(self, final_url: str) -> bool:
         """检查最终跳转地址是否已被处理过（兼容 query 参数与作品 ID 等价地址）"""

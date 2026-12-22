@@ -4,6 +4,7 @@
 获取爬取目标 URL 列表。
 """
 
+import html
 import json
 import re
 
@@ -109,6 +110,99 @@ def fetch_urls_from_youdao() -> list[str]:
     except Exception as e:
         log(f"  获取有道云内容失败: {e}")
         return []
+
+
+_NOTE_HEADERS = {
+    "Accept": "*/*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/126.0.0.0 Safari/537.36",
+}
+
+
+def _html_to_text(html_content: str) -> str:
+    """把笔记 HTML 正文转为纯文本（块级标签换行、去标签、还原实体）"""
+    if not html_content:
+        return ""
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", "", html_content)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(div|p|li|h[1-6]|tr|pre)>", "\n", text)
+    text = re.sub(r"(?s)<[^>]+>", "", text)
+    text = html.unescape(text).replace("\xa0", " ")
+    lines = [ln.strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def parse_note_content(content: str) -> str:
+    """把笔记接口返回的 content 字段转为纯文本。
+
+    兼容两种格式：
+      - HTML（旧编辑器 / 默认 sev=j1 返回）：<div yne-bulb-block=...>正文</div>
+      - JSON（new-json-editor 返回）：递归提取 key='8' 的文本节点
+    """
+    if not content:
+        return ""
+    stripped = content.lstrip()
+    if stripped.startswith("{"):
+        return _parse_youdao_content(stripped) or ""
+    return _html_to_text(content)
+
+
+def _extract_share_key(share_url: str) -> str:
+    """从分享链接（含短链）解析出笔记 shareKey"""
+    m = re.search(r"[?&]id=([0-9a-fA-F]{16,})", share_url or "")
+    if m:
+        return m.group(1)
+    headers = _NOTE_HEADERS
+    with requests.Session() as session:
+        session.headers.update(headers)
+        resp = session.get(share_url, allow_redirects=False, timeout=30)
+        location = resp.headers.get("Location", "") or resp.headers.get("location", "")
+        m = re.search(r"[?&]id=([0-9a-fA-F]{16,})", location)
+        if m:
+            return m.group(1)
+        # 兜底：允许跟随重定向，从最终地址解析
+        resp = session.get(share_url, allow_redirects=True, timeout=30)
+        m = re.search(r"[?&]id=([0-9a-fA-F]{16,})", resp.url or "")
+        if m:
+            return m.group(1)
+    return ""
+
+
+def fetch_note_text(share_url: str) -> str:
+    """通过有道云笔记分享链接获取笔记正文纯文本。
+
+    流程：短链解析 shareKey -> 调用笔记接口
+    https://share.note.youdao.com/yws/api/note/{shareKey}?sev=j1&sec=v1
+    （带 sev=j1 不带 editorVersion 返回 HTML 正文，最易解析）
+    返回纯文本（每行一条原文），失败返回空字符串。
+    """
+    if not share_url:
+        return ""
+    try:
+        share_key = _extract_share_key(share_url)
+        if not share_key:
+            log(f"  无法从有道云分享链接解析笔记ID: {share_url}")
+            return ""
+        api_url = (
+            f"https://share.note.youdao.com/yws/api/note/{share_key}"
+            f"?sev=j1&sec=v1"
+        )
+        resp = requests.get(api_url, headers=_NOTE_HEADERS, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        title = (data.get("tl") or "").strip()
+        content = data.get("content") or ""
+        if not content:
+            log(f"  有道云笔记《{title}》正文为空")
+            return ""
+        text = parse_note_content(content)
+        log(f"  已从有道云笔记《{title}》获取正文 {len(text)} 字符")
+        return text
+    except Exception as e:
+        log(f"  获取有道云笔记正文失败: {e}")
+        return ""
 
 
 if __name__ == "__main__":

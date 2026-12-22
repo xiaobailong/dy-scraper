@@ -30,11 +30,23 @@ class FileStorageManager:
 
     def __init__(
         self,
-        temp_base: Path = Path("C:/Users/766698/Downloads"),
-        final_base: Path = Path("D:/TMP/douyin"),
+        temp_base: Path | None = None,
+        final_base: Path | None = None,
     ):
-        self._temp_base = temp_base
-        self._final_base = final_base
+        # 目录统一从配置表读取：DOWNLOAD_TEMP_DIR（临时根目录）/ DOUYIN_DIR（最终根目录）
+        if temp_base is None or final_base is None:
+            try:
+                import config
+                if temp_base is None:
+                    temp_base = Path(str(getattr(config, "DOWNLOAD_TEMP_DIR", "") or ""))
+                if final_base is None:
+                    final_base = Path(str(getattr(config, "DOUYIN_DIR", "") or ""))
+            except Exception:
+                pass
+        if not temp_base or not final_base or str(temp_base) in ("", ".") or str(final_base) in ("", "."):
+            raise RuntimeError("配置表缺少 DOWNLOAD_TEMP_DIR / DOUYIN_DIR，无法初始化存储目录")
+        self._temp_base = Path(temp_base)
+        self._final_base = Path(final_base)
 
         self.temp_video_dir = temp_base / "douyin_temp_videos"
         self.temp_image_dir = temp_base / "douyin_temp_images"

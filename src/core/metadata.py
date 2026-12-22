@@ -103,10 +103,13 @@ async () => {
     result.ssrAvailable = ssrAvailable;
 
     // 抖音号字段名变体（笔记页 RENDER_DATA 可能用不同命名）
-    const CODE_KEYS = ['unique_id', 'short_id', 'uid', 'author_uid', 'user_id', 'douyin_id', 'account_id'];
+    const CODE_KEYS = ['unique_id', 'short_id', 'author_uid', 'user_id', 'douyin_id', 'account_id', 'uid'];
     function _extractCode(obj) {
         for (const k of CODE_KEYS) {
             if (k in obj) {
+                // uid 仅在对象带 sec_uid（真正的作者对象）时才可作为抖音号兜底，
+                // 避免把 SSR 里的当前登录用户(app.user.info: nickname+uid)误当成内容作者
+                if (k === 'uid' && !obj.sec_uid) continue;
                 const v = obj[k];
                 if (typeof v === 'string' && v && v !== '0' && v !== 'undefined') return v;
                 if (typeof v === 'number' && v > 0) return String(v);
@@ -176,10 +179,13 @@ async () => {
                 }
             }
         }
-        return (found.nickname || found.unique_id || found.short_id || found.sec_uid) ? found : null;
+        // 必须带抖音号（unique_id/short_id）或作者 sec_uid；仅有昵称的对象（如 SSR 里的登录用户）不算作者
+        return (found.unique_id || found.short_id || (found.nickname && found.sec_uid)) ? found : null;
     }
 
     for (const key of ssrKeys) {
+        // RENDER_DATA 由策略2 专门从 script#RENDER_DATA 解析；window.RENDER_DATA 可能不是纯数据
+        if (key === 'RENDER_DATA') continue;
         if (window[key]) {
             try {
                 const data = typeof window[key] === 'string'
@@ -228,6 +234,7 @@ async () => {
     // ========================================
     if (!result.author) {
         for (const key of ssrKeys) {
+            if (key === 'RENDER_DATA') continue;
             if (window[key]) {
                 try {
                     const data = typeof window[key] === 'string'
@@ -249,17 +256,15 @@ async () => {
                     if (hasAnyDetail && !validDetail) continue;
 
                     const jsonStr = JSON.stringify(data);
-                    const nickMatch = jsonStr.match(/"nickname"\s*:\s*"([^"]+)"/);
-                    if (nickMatch) result.author = nickMatch[1];
                     const uidMatch = jsonStr.match(/"unique_id"\s*:\s*"([^"]+)"/);
                     if (uidMatch && !result.authorCode) result.authorCode = uidMatch[1];
                     if (!result.authorCode) {
                         const sidMatch = jsonStr.match(/"short_id"\s*:\s*"([^"]+)"|"short_id"\s*:\s*(\d+)/);
                         if (sidMatch) result.authorCode = sidMatch[1] || sidMatch[2];
                     }
-                    // 笔记页变体字段名
+                    // 笔记页变体字段名（不含 uid，避免把登录用户 uid 当抖音号）
                     if (!result.authorCode) {
-                        for (const ck of ['uid', 'author_uid', 'user_id', 'douyin_id', 'account_id']) {
+                        for (const ck of ['author_uid', 'user_id', 'douyin_id', 'account_id']) {
                             const re = new RegExp('"' + ck + '"\\s*:\\s*"([^"]+)"');
                             const m = jsonStr.match(re);
                             if (m && m[1] && m[1] !== '0') {
@@ -268,6 +273,9 @@ async () => {
                             }
                         }
                     }
+                    // 仅当同时找到抖音号时才认为 SSR 中存在作者信息（SSR 里的 nickname 可能只是登录用户）
+                    const nickMatch = jsonStr.match(/"nickname"\s*:\s*"([^"]+)"/);
+                    if (nickMatch && result.authorCode) result.author = nickMatch[1];
                     if (result.author) {
                         result.extractSource = 'ssr_regex:' + key;
                         break;
@@ -333,17 +341,22 @@ async () => {
                             if (sidMatch) result.authorCode = sidMatch[1] || sidMatch[2];
                         }
                         if (!result.authorCode) {
-                            for (const ck of ['uid', 'author_uid', 'user_id', 'douyin_id', 'account_id']) {
-                            const re = new RegExp('"' + ck + '"\\s*:\\s*"([^"]+)"');
-                            const m = jsonStr.match(re);
-                            if (m && m[1] && m[1] !== '0') {
-                                result.authorCode = m[1];
-                                break;
+                            for (const ck of ['author_uid', 'user_id', 'douyin_id', 'account_id']) {
+                                const re = new RegExp('"' + ck + '"\\s*:\\s*"([^"]+)"');
+                                const m = jsonStr.match(re);
+                                if (m && m[1] && m[1] !== '0') {
+                                    result.authorCode = m[1];
+                                    break;
+                                }
                             }
                         }
-                    if (result.authorCode && !result.extractSource) result.extractSource = 'render_data_regex';
-                    }
-                } catch(e) {}
+                        // 只有找到抖音号时，才用同一 SSR JSON 里的 nickname 作为作者昵称
+                        if (result.authorCode && !result.author) {
+                            const nickMatch = jsonStr.match(/"nickname"\s*:\s*"([^"]+)"/);
+                            if (nickMatch) result.author = nickMatch[1];
+                        }
+                        if (result.authorCode && !result.extractSource) result.extractSource = 'render_data_regex';
+                    } catch(e) {}
                 }
             }
         }
@@ -797,8 +810,50 @@ def _image_quality_score(url: str) -> int:
 # Python 端: 从 detail API 响应中提取作者信息
 # ============================================================
 
-# extractSource 来源中，下这些可能混入登录用户数据，不可靠，需要 API 覆盖
+# extractSource 来源中，以下可能混入登录用户数据，不可靠，需要 API 覆盖
 _UNRELIABLE_SOURCES = frozenset({"dom:user_info", "title_parse", "meta_tags", "render_data_deep"})
+
+
+def _is_unreliable_source(source: str) -> bool:
+    """判断浏览器端提取来源是否不可靠。
+
+    实测抖音详情页 SSR(RENDER_DATA 等) 只包含当前登录用户(app.user.info)，
+    不包含内容作者；因此 SSR 系列来源以及 DOM/标题兜底都视为不可靠，
+    需要用 detail/post API 或用户信息 API 覆盖。
+    """
+    src = source or ""
+    if src in _UNRELIABLE_SOURCES:
+        return True
+    return src.startswith(("ssr_deep", "ssr_regex", "render_data", "title_parse", "dom:user_info", "meta_tags"))
+
+
+def _extract_query_param(url: str, name: str) -> str:
+    """从 URL query 中提取参数值"""
+    if not url or not name:
+        return ""
+    m = re.search(r"[?&]" + re.escape(name) + r"=([^&#]+)", url)
+    return m.group(1) if m else ""
+
+
+def _find_aweme_in_post_list(data: dict, page_url: str) -> dict | None:
+    """从 aweme/post 接口响应(aweme_list)中查找当前页面对应的作品对象。
+
+    优先按页面 URL 中的 aweme_id 精确匹配；找不到则返回 None。
+    """
+    aweme_list = data.get("aweme_list")
+    if not isinstance(aweme_list, list):
+        return None
+    page_ids = _extract_ids_from_url(page_url)
+    if page_ids:
+        for item in aweme_list:
+            if not isinstance(item, dict):
+                continue
+            aid = str(item.get("aweme_id") or item.get("note_id") or "")
+            if aid and aid in page_ids:
+                return item
+        return None
+    # 页面 URL 无 id 时无法精确匹配，宁可不取（避免拿到作者其他作品的作者信息）
+    return None
 
 
 async def extract_from_api_responses(detail_responses: list, page_data: dict) -> dict:
@@ -816,15 +871,20 @@ async def extract_from_api_responses(detail_responses: list, page_data: dict) ->
     code_found = bool(page_data.get("authorCode"))
 
     # DOM 提取的 author/authorCode 可能不准确（如侧边栏混入登录用户，或上一页面残留值），
-    # 如果 extractSource 是不可靠来源，则强制用 API 响应覆盖
+    # 如果 extractSource 是不可靠来源，则清空后用 API 响应覆盖（原值暂存，最后仍为空再兜底恢复）
     extract_source = page_data.get("extractSource", "")
-    _force_override = extract_source in _UNRELIABLE_SOURCES
-    if code_found and _force_override:
-        log(f"  [API调试] extractSource={extract_source} 不可靠，强制用API覆盖authorCode", "debug")
-        code_found = False
-    if author_found and _force_override:
-        log(f"  [API调试] extractSource={extract_source} 不可靠，强制用API覆盖author", "debug")
+    _force_override = _is_unreliable_source(extract_source)
+    if _force_override:
+        if page_data.get("author"):
+            page_data.setdefault("_fallbackAuthor", page_data["author"])
+            log(f"  [API调试] extractSource={extract_source} 不可靠，强制用API覆盖author", "debug")
+        if page_data.get("authorCode"):
+            page_data.setdefault("_fallbackAuthorCode", page_data["authorCode"])
+            log(f"  [API调试] extractSource={extract_source} 不可靠，强制用API覆盖authorCode", "debug")
+        page_data["author"] = ""
+        page_data["authorCode"] = ""
         author_found = False
+        code_found = False
 
     for resp in detail_responses:
         try:
@@ -871,19 +931,37 @@ async def extract_from_api_responses(detail_responses: list, page_data: dict) ->
             continue
 
         # JSON 解析成功：先定位到 detail 对象，做归属校验，再取 author
+        _post_item = None
         _detail_obj = None
-        for _dk in ("aweme_detail", "note_detail"):
-            _d = data.get(_dk)
-            if isinstance(_d, dict):
-                _detail_obj = _d
-                break
+        if isinstance(data, dict) and isinstance(data.get("aweme_list"), list):
+            # 图文页通过 /aweme/v1/web/aweme/post/ 加载当前作品，需按 aweme_id 精确匹配
+            _post_item = _find_aweme_in_post_list(data, page_url)
+            if _post_item is not None:
+                _detail_obj = _post_item
+            else:
+                # 列表里没有当前作品：记录该 post 请求对应的作者 sec_uid 作为兜底，
+                # 后续策略6 会用它调用用户信息 API 获取正确昵称/抖音号
+                _sec = _extract_query_param(resp.url, "sec_user_id")
+                if _sec:
+                    page_data["secUid"] = _sec
+                continue
+        else:
+            for _dk in ("aweme_detail", "note_detail"):
+                _d = data.get(_dk)
+                if isinstance(_d, dict):
+                    _detail_obj = _d
+                    break
         if _detail_obj and page_url and not _detail_belongs_to_current_page(_detail_obj, page_url):
             # 这个响应不属于当前页面（上一页面 pending 回调），跳过
             log(f"  [API归属校验] 作者信息丢弃（aweme_id={_extract_detail_id(_detail_obj)[:20]} 不在当前URL）", "debug")
             continue
 
         # JSON 解析成功：先定位到 author 对象，再从中提取，避免混入其他用户的 short_id
-        author_obj = _extract_author_object(data)
+        if _post_item is not None:
+            _a = _post_item.get("author")
+            author_obj = _a if isinstance(_a, dict) else None
+        else:
+            author_obj = _extract_author_object(data)
         log(f"  [API调试] URL={resp.url[:100]}, 找到author对象={author_obj is not None}, "
             f"keys={list(author_obj.keys())[:10] if author_obj else 'N/A'}", "debug")
         if author_obj:
@@ -1062,7 +1140,7 @@ async def extract_metadata(page, detail_responses: list, ctx: PageContext = None
     # 策略6 (Python端兜底): 有 sec_uid 时，如果 authorCode 为空或来自不可靠来源，
     # 用 Playwright 调用用户信息 API 获取准确值
     extract_source = page_data.get("extractSource", "")
-    code_from_dom = extract_source in _UNRELIABLE_SOURCES
+    code_from_dom = _is_unreliable_source(extract_source)
     author_from_dom = code_from_dom
     needs_api_code = (not page_data.get("authorCode")) or code_from_dom
     needs_api_author = (not page_data.get("author")) or author_from_dom
@@ -1096,6 +1174,12 @@ async def extract_metadata(page, detail_responses: list, ctx: PageContext = None
 
     if page_data.get("authorCode") and not page_data.get("extractSource", "").startswith("api"):
         log(f"  API响应补充提取成功: {page_data.get('authorCode')}", "debug")
+
+    # 不可靠来源被清空后，若 API/用户信息接口都没能补全，则恢复原值兜底（避免作者完全为空）
+    if not page_data.get("author") and page_data.get("_fallbackAuthor"):
+        page_data["author"] = page_data["_fallbackAuthor"]
+    if not page_data.get("authorCode") and page_data.get("_fallbackAuthorCode"):
+        page_data["authorCode"] = page_data["_fallbackAuthorCode"]
 
     # ── 填充 PageContext ──
     ctx.final_url = page_data.get("pageUrl", "") or current_page_url
