@@ -26,6 +26,8 @@ _COVER_PATTERNS = [
     r'/cover/',
     r'video_cover',
     r'cover_image',
+    r'biz_tag=[^&]*cover',
+    r'pcweb_cover',
 ]
 
 # 表情包/贴纸 URL 特征

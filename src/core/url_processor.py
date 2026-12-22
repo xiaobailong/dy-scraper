@@ -240,6 +240,22 @@ class UrlProcessor:
 
         return True, ""
 
+    @staticmethod
+    def _is_video_page(ctx: PageContext) -> bool:
+        """判断当前页面是否为视频详情页（/video/）。
+
+        视频详情页的媒体内容只有视频，DOM/网络请求里采集到的图片均为视频封面、
+        相关推荐缩略图或页面 UI 素材，不应下载。图文页（/note/、/slides/）仍保留
+        DOM+网络图片兜底。
+        """
+        url = (ctx.final_url or "").lower()
+        if "/video/" in url:
+            return True
+        if "/note/" in url or "/slides/" in url:
+            return False
+        # 无明确路径特征时：有视频且无 API 图片，按视频页处理
+        return bool(ctx.api_video_urls) and not ctx.api_image_urls
+
     def _merge_urls(self, ctx: PageContext) -> None:
         """合并视频/图片 URL（优先级：API > SSR > DOM > 网络请求）"""
         if ctx.api_video_urls:
@@ -260,6 +276,10 @@ class UrlProcessor:
             log(f"  API/SSR获取到 {len(ctx.api_image_urls)} 个图片链接，优先使用")
             all_image_urls = list(dict.fromkeys(ctx.api_image_urls))
             all_image_urls = sort_images_by_quality(all_image_urls)
+        elif self._is_video_page(ctx):
+            # 视频详情页只有视频是内容，页面上的图片全是封面/相关推荐缩略图/UI 素材
+            log("  视频详情页不采集图片（DOM/网络图片均为封面/推荐/UI素材），跳过图片兜底")
+            all_image_urls = []
         else:
             log(f"  API/SSR均未获取到图片链接，退到DOM+网络请求")
             all_image_urls = list(dict.fromkeys(ctx.dom_image_urls + ctx.network_image_urls))

@@ -69,6 +69,9 @@ def is_ui_asset(url: str) -> bool:
     # 抖音小图标/表情包（obj/tos-cn-i-tsj2vxp0zn 路径通常是 UI 素材）
     if "tsj2vxp0zn" in url_lower and "obj/" in url_lower:
         return True
+    # 抖音前端静态占位图（如 lf3-social.iesdouyin.com/.../douyin-social-cdn/pcim/static/image/EmptyList-dark.png）
+    if "douyin-social-cdn" in url_lower or "/pcim/static/" in url_lower:
+        return True
     return False
 
 
