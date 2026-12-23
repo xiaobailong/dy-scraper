@@ -61,6 +61,26 @@ def _md5_of_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# curl 常见失败码的中文说明（stderr 为空时用于诊断）
+_CURL_RC_HINTS = {
+    5: "代理解析失败",
+    6: "域名解析失败",
+    7: "连接失败",
+    28: "下载超时",
+    35: "TLS握手失败",
+    56: "接收数据失败",
+}
+
+
+def _is_proxy_error(returncode: int, stderr: str) -> bool:
+    """判断 curl 失败是否由代理配置/代理不可用引起（可改用 --noproxy 直连重试）。"""
+    if returncode == 5:
+        return True
+    if returncode == 7 and "proxy" in (stderr or "").lower():
+        return True
+    return False
+
+
 def download_file_sync(url: str, save_path: Path, referer: str = "",
                        max_size: int | None = MAX_FILE_SIZE) -> tuple[bool, str, str]:
     """同步下载文件（curl.exe 实现），返回 (成功, 大小描述, md5, 实际下载地址, 页面来源)
@@ -70,7 +90,7 @@ def download_file_sync(url: str, save_path: Path, referer: str = "",
     tmp_path = save_path.with_name(save_path.name + ".part")
     try:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [
+        base_cmd = [
             _curl_bin(), "-sS", "-L", "--fail",
             "--connect-timeout", "15", "--max-time", "300",
             "--retry", "2", "--retry-delay", "2",
@@ -80,20 +100,29 @@ def download_file_sync(url: str, save_path: Path, referer: str = "",
         ]
         if max_size is not None:
             # 超过大小限制时让 curl 尽早中止，避免先完整下载大文件再删除
-            cmd += ["--max-filesize", str(max_size)]
+            base_cmd += ["--max-filesize", str(max_size)]
         if referer:
-            cmd += ["-e", referer]
-        cmd.append(url)
+            base_cmd += ["-e", referer]
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=360,
+        proc = subprocess.run(base_cmd + [url], capture_output=True, text=True, timeout=360,
                               creationflags=_NO_WINDOW_FLAGS)
+        if proc.returncode != 0 and _is_proxy_error(proc.returncode, proc.stderr or ""):
+            # 启动进程的环境里可能带有失效的 HTTP_PROXY/HTTPS_PROXY（被外部工具注入），
+            # 导致所有下载固定报 curl rc=5（Could not resolve proxy），此时绕过代理直连重试一次。
+            log(f"  [下载] 代理不可用（curl rc={proc.returncode}），改用直连重试")
+            if tmp_path.exists():
+                safe_unlink(tmp_path)
+            proc = subprocess.run(base_cmd + ["--noproxy", "*", url], capture_output=True,
+                                  text=True, timeout=360, creationflags=_NO_WINDOW_FLAGS)
         if proc.returncode != 0 or not tmp_path.exists():
             if tmp_path.exists():
                 safe_unlink(tmp_path)
             err = (proc.stderr or "").strip()
             if max_size is not None and (proc.returncode == 63 or "maximum file size" in err.lower()):
                 return False, f"超过{format_bytes(max_size)}限制", "", "", ""
-            err = err or f"curl rc={proc.returncode}"
+            if not err:
+                hint = _CURL_RC_HINTS.get(proc.returncode)
+                err = f"{hint} (curl rc={proc.returncode})" if hint else f"curl rc={proc.returncode}"
             return False, err[:200], "", "", ""
 
         total = tmp_path.stat().st_size
