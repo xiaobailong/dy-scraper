@@ -7,13 +7,15 @@ import asyncio
 import hashlib
 import os
 import re
-import shutil
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util import Retry
 
 from config import MAX_FILE_SIZE, MIN_FILE_SIZE
 from common.logger import log
@@ -25,10 +27,13 @@ if TYPE_CHECKING:
     from entity.page_context import PageContext
 
 
-# urllib 的 OpenSSL TLS 指纹会被 www.douyin.com / douyinvod.com 直接重置连接
-# （WinError 10054），Windows 自带 curl.exe 走 Schannel 指纹可正常下载，故用 curl 实现。
-_CURL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+# 下载用 requests 流式实现：每次请求新建 Session 且 trust_env=False，
+# 不读系统/环境代理（宿主进程注入失效代理时也不会失败）。
+_DOWNLOAD_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+_CONNECT_TIMEOUT = 15
+_READ_TIMEOUT = 120
+_MAX_REDIRECTS = 10
 
 # 抖音音视频分离流标记：音频流的 URL 路径含 media-audio-und-mp4a，不是视频内容
 _AUDIO_STREAM_HINTS = (
@@ -44,27 +49,16 @@ def is_audio_stream_url(url: str) -> bool:
     url_lower = (url or "").lower()
     return any(hint in url_lower for hint in _AUDIO_STREAM_HINTS)
 
-# 以 pythonw.exe 无控制台方式运行时，子进程（curl）不创建控制台窗口，
-# 否则每次下载都会弹出黑框闪烁
-_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
-def _curl_bin() -> str:
-    return shutil.which("curl.exe") or shutil.which("curl") or "curl.exe"
-
-
-def curl_direct_env() -> dict[str, str]:
-    """构造强制直连的 curl 子进程环境（剥离所有代理相关环境变量）。
-
-    宿主进程（IDE/自动化工具/代理客户端）可能注入失效或不可解析的
-    HTTP_PROXY/HTTPS_PROXY/ALL_PROXY，导致 curl 固定报
-    rc=5（Could not resolve proxy）而所有下载失败；配合命令行的
-    --noproxy "*" 一起双保险，确保下载永远直连。
-    """
-    env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
-    env["NO_PROXY"] = "*"
-    env["no_proxy"] = "*"
-    return env
+def _make_session() -> requests.Session:
+    """新建下载 Session：禁用代理环境探测，仅对连接/读取瞬时错误自动重试 2 次"""
+    session = requests.Session()
+    session.trust_env = False
+    session.max_redirects = _MAX_REDIRECTS
+    retry = Retry(total=2, connect=2, read=2, status=0, backoff_factor=1.0)
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
 
 def _md5_of_file(path: Path) -> str:
@@ -75,74 +69,55 @@ def _md5_of_file(path: Path) -> str:
     return h.hexdigest()
 
 
-# curl 常见失败码的中文说明（stderr 为空时用于诊断）
-_CURL_RC_HINTS = {
-    5: "代理解析失败",
-    6: "域名解析失败",
-    7: "连接失败",
-    28: "下载超时",
-    35: "TLS握手失败",
-    56: "接收数据失败",
-}
-
-
 def download_file_sync(url: str, save_path: Path, referer: str = "",
-                       max_size: int | None = MAX_FILE_SIZE) -> tuple[bool, str, str]:
-    """同步下载文件（curl.exe 实现），返回 (成功, 大小描述, md5, 实际下载地址, 页面来源)
+                       max_size: int | None = MAX_FILE_SIZE) -> tuple[bool, str, str, str, str]:
+    """同步下载文件（requests 流式实现），返回 (成功, 大小描述, md5, 实际下载地址, 页面来源)
 
-    max_size 为 None 时不限制大小；超过限制时终止并删除临时文件。
-    固定走直连（--noproxy "*" + 剥离代理环境变量），不受宿主环境里失效代理影响。
+    max_size 为 None 时不限制大小；超过限制时中止下载并删除临时文件。
     """
     tmp_path = save_path.with_name(save_path.name + ".part")
+    headers = {"User-Agent": _DOWNLOAD_UA}
+    if referer:
+        headers["Referer"] = referer
     try:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        base_cmd = [
-            _curl_bin(), "-sS", "-L", "--fail",
-            "--noproxy", "*",
-            "--connect-timeout", "15", "--max-time", "300",
-            "--retry", "2", "--retry-delay", "2",
-            "-A", _CURL_UA,
-            "-o", str(tmp_path),
-            "-w", "%{http_code}\t%{size_download}\t%{url_effective}",
-        ]
-        if max_size is not None:
-            # 超过大小限制时让 curl 尽早中止，避免先完整下载大文件再删除
-            base_cmd += ["--max-filesize", str(max_size)]
-        if referer:
-            base_cmd += ["-e", referer]
-
-        proc = subprocess.run(base_cmd + [url], capture_output=True, text=True, timeout=360,
-                              env=curl_direct_env(), creationflags=_NO_WINDOW_FLAGS)
-        if proc.returncode != 0 or not tmp_path.exists():
-            if tmp_path.exists():
-                safe_unlink(tmp_path)
-            err = (proc.stderr or "").strip()
-            if max_size is not None and (proc.returncode == 63 or "maximum file size" in err.lower()):
-                return False, f"超过{format_bytes(max_size)}限制", "", "", ""
-            if err:
-                # stderr 里通常带 curl rc，保留原文便于定位，同时保证错误信息可读
-                log(f"  [下载] curl 失败 rc={proc.returncode}: {err[:160]}")
-            if not err:
-                hint = _CURL_RC_HINTS.get(proc.returncode)
-                err = f"{hint} (curl rc={proc.returncode})" if hint else f"curl rc={proc.returncode}"
-            return False, err[:200], "", "", ""
-
-        total = tmp_path.stat().st_size
-        if max_size is not None and total > max_size:
-            safe_unlink(tmp_path)
-            return False, f"超过{format_bytes(max_size)}限制({format_bytes(total)})", "", "", ""
-
-        actual_url = url
-        parts = (proc.stdout or "").strip().split("\t")
-        if len(parts) == 3:
-            if not parts[0].startswith("2"):
-                safe_unlink(tmp_path)
-                return False, f"HTTP {parts[0]}", "", "", ""
-            actual_url = parts[2]
+        with _make_session() as session:
+            with session.get(
+                url, headers=headers, stream=True,
+                timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT),
+                allow_redirects=True,
+            ) as resp:
+                if not (200 <= resp.status_code < 300):
+                    return False, f"HTTP {resp.status_code}", "", "", ""
+                actual_url = resp.url
+                # Content-Length 可信（未压缩）且已超限时直接放弃，避免白下载大文件
+                content_length = resp.headers.get("Content-Length") or ""
+                encoding = (resp.headers.get("Content-Encoding") or "").lower()
+                if (max_size is not None and content_length.isdigit()
+                        and encoding in ("", "identity") and int(content_length) > max_size):
+                    return False, f"超过{format_bytes(max_size)}限制", "", "", ""
+                total = 0
+                exceeded = False
+                with open(tmp_path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1 << 16):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if max_size is not None and total > max_size:
+                            exceeded = True
+                            break
+                        f.write(chunk)
+                if exceeded:
+                    safe_unlink(tmp_path)
+                    return False, f"超过{format_bytes(max_size)}限制", "", "", ""
 
         md5 = _md5_of_file(tmp_path)
         os.replace(tmp_path, save_path)
         return True, format_bytes(total), md5, actual_url, referer
+    except requests.RequestException as e:
+        if tmp_path.exists():
+            safe_unlink(tmp_path)
+        return False, f"下载失败: {str(e)[:180]}", "", "", ""
     except Exception as e:
         if tmp_path.exists():
             safe_unlink(tmp_path)

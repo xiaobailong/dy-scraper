@@ -58,12 +58,12 @@ for _stream in (sys.stdout, sys.stderr):
 import argparse
 import asyncio
 import re
-import shutil
 import sqlite3
-import subprocess
 import time
 from collections import OrderedDict
 from pathlib import Path
+
+import requests
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = PROJECT_ROOT / "src"
@@ -79,7 +79,6 @@ from common.utils import normalize_url, scan_existing_md5s
 from common.video_dedup import VideoDedupChecker
 from common.image_dedup import ImageDedupChecker
 from core.browser_manager import BrowserManager
-from core.downloader import curl_direct_env
 from core.file_storage import FileStorageManager
 from core.url_processor import UrlProcessor
 from data.db_sync_manager import SyncManager
@@ -349,19 +348,23 @@ def _extract_aweme_id(url: str) -> str:
 
 
 def _resolve_redirect_chain(url: str) -> str:
-    """用 curl 跟随短链重定向，返回最终 location（或链中带 sec_uid 的地址）"""
-    curl = shutil.which("curl.exe") or shutil.which("curl") or "curl"
+    """用 requests 跟随短链重定向，返回链中带 sec_uid 的地址或最终地址"""
+    session = requests.Session()
+    session.trust_env = False  # 不走系统/环境代理
+    session.headers.update({"User-Agent": USER_AGENT})
     try:
-        proc = subprocess.run(
-            [curl, "-sIL", "--noproxy", "*", "--max-time", "20", "-A", USER_AGENT, url],
-            capture_output=True, text=True, timeout=30, encoding="utf-8", errors="ignore",
-            env=curl_direct_env(),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        resp = session.get(url, allow_redirects=True, timeout=20)
     except Exception as e:
         log(f"  ⚠️ 解析短链接失败: {e}")
         return url
-    locations = re.findall(r"(?im)^location:\s*(\S+)", proc.stdout or "")
+    finally:
+        session.close()
+    locations = []
+    for h in resp.history:
+        loc = h.headers.get("Location")
+        if loc:
+            locations.append(loc)
+    locations.append(resp.url)
     for loc in locations:
         if _extract_sec_uid(loc):
             return loc
