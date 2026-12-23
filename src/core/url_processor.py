@@ -24,8 +24,10 @@ from entity.scrape_stats import ScrapeStats
 
 try:
     from playwright.async_api import Page
+    from playwright._impl._errors import Error as PlaywrightError
 except ImportError:
     Page = None
+    PlaywrightError = Exception
 
 
 class UrlProcessor:
@@ -120,7 +122,7 @@ class UrlProcessor:
         ctx = None
         for attempt in range(1, MAX_EMPTY_RETRY + 1):
             if attempt > 1:
-                log(f"  [重试 {attempt}/{MAX_EMPTY_RETRY}] 页面未渲染出内容（空壳页），重新加载...")
+                log(f"  [重试 {attempt}/{MAX_EMPTY_RETRY}] 页面未渲染出内容（空壳页）或提取时发生跳转，重新加载...")
                 _req_start = len(collected_requests)
                 _detail_start = len(detail_responses)
                 try:
@@ -147,7 +149,16 @@ class UrlProcessor:
 
             # ── 提取元数据 ──
             log("[4/6] 提取页面数据...")
-            ctx = await metadata.extract_metadata(page, detail_responses[_detail_start:], ctx)
+            try:
+                ctx = await metadata.extract_metadata(page, detail_responses[_detail_start:], ctx)
+            except PlaywrightError as e:
+                if not self._is_navigation_error(e):
+                    raise
+                log(f"  ⚠️ 提取时页面发生跳转/导航，执行上下文被销毁: {str(e)[:150]}")
+                if attempt >= MAX_EMPTY_RETRY:
+                    log(f"  ⚠️ 连续 {MAX_EMPTY_RETRY} 次提取时页面跳转，跳过当前 URL 且不写入跳过表，下次运行会重试")
+                    return None, final_url or last_final_url or ""
+                continue
             ctx.push_stage("extract_meta")
 
             _new_requests = collected_requests[_req_start:]
@@ -208,6 +219,19 @@ class UrlProcessor:
     # ──────────────────────────────────────────────
     # 内部方法
     # ──────────────────────────────────────────────
+
+    @staticmethod
+    def _is_navigation_error(exc: Exception) -> bool:
+        """判断异常是否由页面跳转/导航导致（JS 执行上下文被销毁）。"""
+        msg = str(exc)
+        markers = (
+            "Execution context was destroyed",
+            "most likely because of a navigation",
+            "Cannot find context with specified id",
+            "Frame was detached",
+            "Navigating frame was detached",
+        )
+        return any(m in msg for m in markers)
 
     @staticmethod
     def _is_empty_shell(ctx: PageContext) -> bool:
