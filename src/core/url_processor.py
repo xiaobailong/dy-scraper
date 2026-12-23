@@ -10,7 +10,13 @@ from pathlib import Path
 
 from common.logger import log
 import core.metadata as metadata
-from core.downloader import deduplicate_videos, download_files, extract_urls_from_network, sort_images_by_quality
+from core.downloader import (
+    deduplicate_videos,
+    download_files,
+    extract_urls_from_network,
+    is_audio_stream_url,
+    sort_images_by_quality,
+)
 from common.utils import is_ui_asset, normalize_url
 from common.image_dedup import ImageDedupChecker
 from entity.page_context import PageContext
@@ -270,6 +276,7 @@ class UrlProcessor:
         all_video_urls = [u for u in all_video_urls
                           if not u.startswith("blob:")
                           and not is_ui_asset(u)
+                          and not is_audio_stream_url(u)
                           and not any(u.lower().endswith(ext) or f"{ext}?" in u.lower() for ext in _audio_exts)]
 
         if ctx.api_image_urls:

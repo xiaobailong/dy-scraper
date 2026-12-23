@@ -945,6 +945,8 @@ class BloggerFileStorageManager(FileStorageManager):
             return
         self.temp_video_dir.mkdir(parents=True, exist_ok=True)
         self.temp_image_dir.mkdir(parents=True, exist_ok=True)
+        self._clean_partial_files(self.temp_video_dir, "视频")
+        self._clean_partial_files(self.temp_image_dir, "图片")
         has_temp_video = any(f.is_file() for f in self.temp_video_dir.iterdir())
         has_temp_image = any(f.is_file() for f in self.temp_image_dir.iterdir())
         if has_temp_video or has_temp_image:

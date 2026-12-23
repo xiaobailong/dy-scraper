@@ -68,6 +68,10 @@ class FileStorageManager:
         self.final_video_dir.mkdir(parents=True, exist_ok=True)
         self.final_image_dir.mkdir(parents=True, exist_ok=True)
 
+        # 清理上次下载中断残留的 .part 临时文件
+        self._clean_partial_files(self.temp_video_dir, "视频")
+        self._clean_partial_files(self.temp_image_dir, "图片")
+
         # 检查临时目录是否有残留文件
         has_temp_video = any(f.is_file() for f in self.temp_video_dir.iterdir()) if self.temp_video_dir.exists() else False
         has_temp_image = any(f.is_file() for f in self.temp_image_dir.iterdir()) if self.temp_image_dir.exists() else False
@@ -77,6 +81,19 @@ class FileStorageManager:
             self._dedup_temp_with_final(self.temp_video_dir, self.final_video_dir, "视频")
             self._dedup_temp_with_final(self.temp_image_dir, self.final_image_dir, "图片")
             log("临时目录去重校验完成\n")
+
+    def _clean_partial_files(self, dir_path: Path, label: str) -> int:
+        """清理目录中未下载完成的 .part 残留文件，返回清理数量"""
+        if not dir_path.exists():
+            return 0
+        cleaned = 0
+        for f in dir_path.iterdir():
+            if f.is_file() and f.name.lower().endswith(".part"):
+                safe_unlink(f)
+                cleaned += 1
+        if cleaned:
+            log(f"  [{label}] 清理未完成的临时文件(.part) {cleaned} 个")
+        return cleaned
 
     def _dedup_temp_with_final(self, temp_dir: Path, final_dir: Path, label: str) -> None:
         """检查临时目录文件是否与目标目录重复（按文件名比对），重复则删除临时副本。
@@ -170,6 +187,12 @@ class FileStorageManager:
         skipped = 0
         for f in src_dir.iterdir():
             if not f.is_file():
+                continue
+            if f.name.lower().endswith(".part"):
+                # 未完成下载的残留文件不移动到最终目录，直接清理
+                safe_unlink(f)
+                skipped += 1
+                log(f"    清理未完成下载(.part): {f.name}")
                 continue
             dst = dst_dir / f.name
             if dst.exists():

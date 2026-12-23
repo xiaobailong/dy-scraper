@@ -30,6 +30,20 @@ if TYPE_CHECKING:
 _CURL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
+# 抖音音视频分离流标记：音频流的 URL 路径含 media-audio-und-mp4a，不是视频内容
+_AUDIO_STREAM_HINTS = (
+    "/media-audio",
+    "media-audio-und-",
+    "mime_type=audio",
+    "audio-und-mp4a",
+)
+
+
+def is_audio_stream_url(url: str) -> bool:
+    """判断 URL 是否为纯音频流（非视频画面），避免把音频 mp4 当视频下载保存。"""
+    url_lower = (url or "").lower()
+    return any(hint in url_lower for hint in _AUDIO_STREAM_HINTS)
+
 # 以 pythonw.exe 无控制台方式运行时，子进程（curl）不创建控制台窗口，
 # 否则每次下载都会弹出黑框闪烁
 _NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -64,6 +78,9 @@ def download_file_sync(url: str, save_path: Path, referer: str = "",
             "-o", str(tmp_path),
             "-w", "%{http_code}\t%{size_download}\t%{url_effective}",
         ]
+        if max_size is not None:
+            # 超过大小限制时让 curl 尽早中止，避免先完整下载大文件再删除
+            cmd += ["--max-filesize", str(max_size)]
         if referer:
             cmd += ["-e", referer]
         cmd.append(url)
@@ -73,7 +90,10 @@ def download_file_sync(url: str, save_path: Path, referer: str = "",
         if proc.returncode != 0 or not tmp_path.exists():
             if tmp_path.exists():
                 safe_unlink(tmp_path)
-            err = (proc.stderr or "").strip() or f"curl rc={proc.returncode}"
+            err = (proc.stderr or "").strip()
+            if max_size is not None and (proc.returncode == 63 or "maximum file size" in err.lower()):
+                return False, f"超过{format_bytes(max_size)}限制", "", "", ""
+            err = err or f"curl rc={proc.returncode}"
             return False, err[:200], "", "", ""
 
         total = tmp_path.stat().st_size
@@ -320,7 +340,7 @@ def extract_urls_from_network(requests: list) -> tuple[list[str], list[str]]:
         if is_ui_asset(url):
             continue
 
-        is_audio = any(ext in url_lower for ext in audio_exts)
+        is_audio = any(ext in url_lower for ext in audio_exts) or is_audio_stream_url(url)
         if is_audio:
             continue
 
