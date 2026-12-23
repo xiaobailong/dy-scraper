@@ -53,6 +53,20 @@ def _curl_bin() -> str:
     return shutil.which("curl.exe") or shutil.which("curl") or "curl.exe"
 
 
+def curl_direct_env() -> dict[str, str]:
+    """构造强制直连的 curl 子进程环境（剥离所有代理相关环境变量）。
+
+    宿主进程（IDE/自动化工具/代理客户端）可能注入失效或不可解析的
+    HTTP_PROXY/HTTPS_PROXY/ALL_PROXY，导致 curl 固定报
+    rc=5（Could not resolve proxy）而所有下载失败；配合命令行的
+    --noproxy "*" 一起双保险，确保下载永远直连。
+    """
+    env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+    env["NO_PROXY"] = "*"
+    env["no_proxy"] = "*"
+    return env
+
+
 def _md5_of_file(path: Path) -> str:
     h = hashlib.md5()
     with open(path, "rb") as f:
@@ -72,26 +86,19 @@ _CURL_RC_HINTS = {
 }
 
 
-def _is_proxy_error(returncode: int, stderr: str) -> bool:
-    """判断 curl 失败是否由代理配置/代理不可用引起（可改用 --noproxy 直连重试）。"""
-    if returncode == 5:
-        return True
-    if returncode == 7 and "proxy" in (stderr or "").lower():
-        return True
-    return False
-
-
 def download_file_sync(url: str, save_path: Path, referer: str = "",
                        max_size: int | None = MAX_FILE_SIZE) -> tuple[bool, str, str]:
     """同步下载文件（curl.exe 实现），返回 (成功, 大小描述, md5, 实际下载地址, 页面来源)
 
     max_size 为 None 时不限制大小；超过限制时终止并删除临时文件。
+    固定走直连（--noproxy "*" + 剥离代理环境变量），不受宿主环境里失效代理影响。
     """
     tmp_path = save_path.with_name(save_path.name + ".part")
     try:
         save_path.parent.mkdir(parents=True, exist_ok=True)
         base_cmd = [
             _curl_bin(), "-sS", "-L", "--fail",
+            "--noproxy", "*",
             "--connect-timeout", "15", "--max-time", "300",
             "--retry", "2", "--retry-delay", "2",
             "-A", _CURL_UA,
@@ -105,21 +112,16 @@ def download_file_sync(url: str, save_path: Path, referer: str = "",
             base_cmd += ["-e", referer]
 
         proc = subprocess.run(base_cmd + [url], capture_output=True, text=True, timeout=360,
-                              creationflags=_NO_WINDOW_FLAGS)
-        if proc.returncode != 0 and _is_proxy_error(proc.returncode, proc.stderr or ""):
-            # 启动进程的环境里可能带有失效的 HTTP_PROXY/HTTPS_PROXY（被外部工具注入），
-            # 导致所有下载固定报 curl rc=5（Could not resolve proxy），此时绕过代理直连重试一次。
-            log(f"  [下载] 代理不可用（curl rc={proc.returncode}），改用直连重试")
-            if tmp_path.exists():
-                safe_unlink(tmp_path)
-            proc = subprocess.run(base_cmd + ["--noproxy", "*", url], capture_output=True,
-                                  text=True, timeout=360, creationflags=_NO_WINDOW_FLAGS)
+                              env=curl_direct_env(), creationflags=_NO_WINDOW_FLAGS)
         if proc.returncode != 0 or not tmp_path.exists():
             if tmp_path.exists():
                 safe_unlink(tmp_path)
             err = (proc.stderr or "").strip()
             if max_size is not None and (proc.returncode == 63 or "maximum file size" in err.lower()):
                 return False, f"超过{format_bytes(max_size)}限制", "", "", ""
+            if err:
+                # stderr 里通常带 curl rc，保留原文便于定位，同时保证错误信息可读
+                log(f"  [下载] curl 失败 rc={proc.returncode}: {err[:160]}")
             if not err:
                 hint = _CURL_RC_HINTS.get(proc.returncode)
                 err = f"{hint} (curl rc={proc.returncode})" if hint else f"curl rc={proc.returncode}"

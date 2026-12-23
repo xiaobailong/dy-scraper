@@ -79,6 +79,7 @@ from common.utils import normalize_url, scan_existing_md5s
 from common.video_dedup import VideoDedupChecker
 from common.image_dedup import ImageDedupChecker
 from core.browser_manager import BrowserManager
+from core.downloader import curl_direct_env
 from core.file_storage import FileStorageManager
 from core.url_processor import UrlProcessor
 from data.db_sync_manager import SyncManager
@@ -352,8 +353,9 @@ def _resolve_redirect_chain(url: str) -> str:
     curl = shutil.which("curl.exe") or shutil.which("curl") or "curl"
     try:
         proc = subprocess.run(
-            [curl, "-sIL", "--max-time", "20", "-A", USER_AGENT, url],
+            [curl, "-sIL", "--noproxy", "*", "--max-time", "20", "-A", USER_AGENT, url],
             capture_output=True, text=True, timeout=30, encoding="utf-8", errors="ignore",
+            env=curl_direct_env(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception as e:
